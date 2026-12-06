@@ -20,24 +20,33 @@ from .torch_ref import fused_private_update_ref
 # Triton backend is optional — gracefully degrade on platforms without Triton
 try:
     from .triton_kernel import (
+        FPUWorkspace,
+        dequantize_group_slots,
         fused_private_update_triton,
         fused_private_update_triton_v2,
         fused_private_update_triton_v2_stream_to_cpu,
+        unpack_int4_slots,
     )
     _HAS_TRITON = True
 except ImportError:
+    FPUWorkspace = None
+    dequantize_group_slots = None
     fused_private_update_triton = None
     fused_private_update_triton_v2 = None
     fused_private_update_triton_v2_stream_to_cpu = None
+    unpack_int4_slots = None
     _HAS_TRITON = False
 
-__version__ = "0.1.1"
+__version__ = "0.2.0"
 __all__ = [
     "FusedUpdateConfig",
     "FusedUpdateOutput",
+    "FPUWorkspace",
+    "dequantize_group_slots",
     "fused_private_update_ref",
     "fused_private_update_triton",
     "fused_private_update_triton_v2",
     "fused_private_update_triton_v2_stream_to_cpu",
+    "unpack_int4_slots",
     "_HAS_TRITON",
 ]

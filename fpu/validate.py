@@ -17,12 +17,15 @@ from .torch_ref import fused_private_update_ref, flatten_state_dict
 try:
     import triton
     from .triton_kernel import (
+        FPUWorkspace,
         compute_l2_norm_and_abs_max_triton,
         compute_transformed_abs_max_triton,
+        dequantize_group_slots,
         fused_private_update_triton,
         fused_private_update_triton_v2,
         fused_private_update_triton_v2_stream_to_cpu,
         materialize_stateless_noise_triton,
+        unpack_int4_slots,
     )
     _HAS_TRITON = True
 except ImportError:
@@ -901,6 +904,321 @@ def validate_stream_to_cpu_matches_full_output(
     return passed
 
 
+def validate_bf16_fp16_native_input(
+    num_params: int = 100_005,
+    slot_capacity: int = 4096,
+    verbose: bool = True,
+) -> bool:
+    """Validate BF16 and FP16 native inputs match FP32-upcast reference without copy."""
+    if not check_triton_available():
+        return True
+
+    device = torch.device("cuda")
+    gen = torch.Generator(device=device)
+    gen.manual_seed(2026)
+    base_f32 = torch.randn(num_params, generator=gen, device=device, dtype=torch.float32)
+    bundle_count = (num_params + slot_capacity - 1) // slot_capacity
+
+    all_passed = True
+    for dtype, label in ((torch.bfloat16, "bfloat16"), (torch.float16, "float16")):
+        flat_lp = base_f32.to(dtype)
+        flat_ref = flat_lp.float()
+        config = FusedUpdateConfig(
+            clip_norm=1.0,
+            noise_multiplier=0.1,
+            quant_bits=8,
+            physical_quantized_output=True,
+            noise_seed=777,
+            stateless_noise=True,
+            quant_group_size=4096,
+        )
+        out_lp = fused_private_update_triton_v2(
+            flat_lp, config, bundle_count, slot_capacity, measure_time=True,
+        )
+        out_ref = fused_private_update_triton_v2(
+            flat_ref, config, bundle_count, slot_capacity, measure_time=True,
+        )
+        dtype_reported = out_lp.metadata.get("input_dtype") == label
+        bytes_ok = out_lp.metadata.get("input_bytes") == num_params * 2
+        exact_match = bool(torch.equal(out_lp.packed_slots, out_ref.packed_slots))
+        scale_err = float(
+            torch.max(torch.abs(out_lp.metadata["group_scales"] - out_ref.metadata["group_scales"])).item()
+        )
+        passed = dtype_reported and bytes_ok and exact_match and scale_err < 1e-6
+        all_passed = all_passed and passed
+        if verbose:
+            print(f"\n--- Native {label.upper()} Input Test ---")
+            print(f"  input_dtype={out_lp.metadata.get('input_dtype')}, input_bytes={out_lp.metadata.get('input_bytes'):,}")
+            print(f"  Exact int8 match vs FP32-cast: {'yes' if exact_match else 'NO'}")
+            print(f"  Max group scale diff: {scale_err:.2e}")
+            print(f"  Result: {'PASSED' if passed else 'FAILED'}")
+
+    return all_passed
+
+
+def validate_physical_int4_and_int16_output(
+    num_params: int = 100_005,  # intentionally odd to test INT4 tail nibble padding
+    slot_capacity: int = 4096,
+    verbose: bool = True,
+) -> bool:
+    """Validate bit-packed physical INT4 (8x vs FP32) and physical INT16 outputs."""
+    if not check_triton_available():
+        return True
+
+    device = torch.device("cuda")
+    gen = torch.Generator(device=device)
+    gen.manual_seed(2026)
+    flat = torch.randn(num_params, generator=gen, device=device, dtype=torch.float32)
+    bundle_count = (num_params + slot_capacity - 1) // slot_capacity
+    total_slots = bundle_count * slot_capacity
+
+    # --- Physical INT4 ---
+    cfg_i4 = FusedUpdateConfig(
+        clip_norm=1.0,
+        noise_multiplier=0.05,
+        quant_bits=4,
+        physical_quantized_output=True,
+        noise_seed=123,
+        stateless_noise=True,
+    )
+    out_i4 = fused_private_update_triton_v2(
+        flat, cfg_i4, bundle_count, slot_capacity, measure_time=True,
+    )
+    noise = materialize_stateless_noise_triton(num_params, seed=123, device=device)
+    transformed = flat * float(out_i4.metadata["clip_scale"]) + noise * float(out_i4.metadata["noise_std"])
+    scale_i4 = float(out_i4.metadata["quant_scale"])
+    expected_i4 = torch.zeros(total_slots, dtype=torch.int8, device=device)
+    expected_i4[:num_params] = torch.clamp(torch.round(transformed / scale_i4), -8, 7).to(torch.int8)
+    expected_i4 = expected_i4.reshape(bundle_count, slot_capacity)
+
+    unpacked_i4 = unpack_int4_slots(out_i4.packed_slots)
+    i4_shape_ok = tuple(out_i4.packed_slots.shape) == (bundle_count, slot_capacity // 2)
+    i4_dtype_ok = out_i4.packed_slots.dtype == torch.uint8
+    i4_bytes_ok = out_i4.metadata.get("output_bytes") == total_slots // 2
+    i4_max_diff = int(torch.max(torch.abs(unpacked_i4.int() - expected_i4.int())).item())
+    i4_padding_ok = bool(torch.all(unpacked_i4.reshape(-1)[num_params:] == 0).item())
+    i4_ok = i4_shape_ok and i4_dtype_ok and i4_bytes_ok and i4_max_diff <= 1 and i4_padding_ok
+
+    # --- Physical INT16 ---
+    cfg_i16 = FusedUpdateConfig(
+        clip_norm=1.0,
+        noise_multiplier=0.0,
+        quant_bits=16,
+        physical_quantized_output=True,
+    )
+    out_i16 = fused_private_update_triton_v2(
+        flat, cfg_i16, bundle_count, slot_capacity, measure_time=True,
+    )
+    i16_dtype_ok = out_i16.packed_slots.dtype == torch.int16
+    i16_bytes_ok = out_i16.metadata.get("output_bytes") == total_slots * 2
+    i16_padding_ok = bool(torch.all(out_i16.packed_slots.reshape(-1)[num_params:] == 0).item())
+    i16_deq = out_i16.packed_slots.float() * float(out_i16.metadata["quant_scale"])
+    expected_scaled = torch.zeros(total_slots, dtype=torch.float32, device=device)
+    expected_scaled[:num_params] = flat * float(out_i16.metadata["clip_scale"])
+    i16_err = float(torch.max(torch.abs(i16_deq.reshape(-1) - expected_scaled)).item())
+    i16_ok = i16_dtype_ok and i16_bytes_ok and i16_padding_ok and i16_err <= float(out_i16.metadata["quant_scale"]) * 1.01
+
+    passed = i4_ok and i16_ok
+    if verbose:
+        print("\n--- Physical INT4 & INT16 Output Test ---")
+        print(f"  INT4 shape={tuple(out_i4.packed_slots.shape)}, bytes={out_i4.metadata.get('output_bytes'):,}, max_q_diff={i4_max_diff}, pad_zero={i4_padding_ok}")
+        print(f"  INT16 dtype={out_i16.packed_slots.dtype}, bytes={out_i16.metadata.get('output_bytes'):,}, deq_err={i16_err:.2e}, pad_zero={i16_padding_ok}")
+        print(f"  Result: {'PASSED' if passed else 'FAILED'}")
+
+    return passed
+
+
+def validate_per_group_online_quant(
+    num_params: int = 100_005,
+    slot_capacity: int = 4096,
+    verbose: bool = True,
+) -> bool:
+    """Validate single-pass online per-group quantization (1024/2048/4096) with DP noise."""
+    if not check_triton_available():
+        return True
+
+    device = torch.device("cuda")
+    gen = torch.Generator(device=device)
+    gen.manual_seed(2026)
+    flat = torch.randn(num_params, generator=gen, device=device, dtype=torch.float32)
+    bundle_count = (num_params + slot_capacity - 1) // slot_capacity
+    total_slots = bundle_count * slot_capacity
+    noise = materialize_stateless_noise_triton(num_params, seed=99, device=device)
+
+    all_passed = True
+    for gsize in (1024, 2048, 4096):
+        cfg = FusedUpdateConfig(
+            clip_norm=1.0,
+            noise_multiplier=0.1,
+            quant_bits=8,
+            physical_quantized_output=True,
+            noise_seed=99,
+            stateless_noise=True,
+            quant_group_size=gsize,
+        )
+        out = fused_private_update_triton_v2(
+            flat, cfg, bundle_count, slot_capacity, measure_time=True,
+        )
+        # Also test chunked consistency with group_size
+        cfg_chunked = FusedUpdateConfig(
+            clip_norm=1.0,
+            noise_multiplier=0.1,
+            quant_bits=8,
+            physical_quantized_output=True,
+            noise_seed=99,
+            stateless_noise=True,
+            quant_group_size=gsize,
+            chunk_size=gsize * 2,
+        )
+        out_chunked = fused_private_update_triton_v2(
+            flat, cfg_chunked, bundle_count, slot_capacity, measure_time=True,
+        )
+
+        # Manual per-group reference
+        transformed = torch.zeros(total_slots, dtype=torch.float32, device=device)
+        transformed[:num_params] = flat * float(out.metadata["clip_scale"]) + noise * float(out.metadata["noise_std"])
+        deq = dequantize_group_slots(
+            out.packed_slots, out.metadata["group_scales"], group_size=gsize, quant_bits=8
+        ).reshape(-1)
+        max_group_scale = float(out.metadata["group_scales"].max().item())
+        max_recon_err = float(torch.max(torch.abs(deq[:num_params] - transformed[:num_params])).item())
+
+        no_pass2 = float(out.metadata.get("quant_stat_ms", -1.0)) == 0.0
+        chunk_eq = bool(
+            torch.equal(out.packed_slots, out_chunked.packed_slots)
+            and torch.equal(out.metadata["group_scales"], out_chunked.metadata["group_scales"])
+        )
+        recon_ok = max_recon_err <= max_group_scale * 0.55
+        pad_ok = bool(torch.all(out.packed_slots.reshape(-1)[num_params:] == 0).item())
+        passed = no_pass2 and chunk_eq and recon_ok and pad_ok
+        all_passed = all_passed and passed
+
+        if verbose:
+            print(f"\n--- Online Per-Group Quant Test (group_size={gsize}) ---")
+            print(f"  quant_stat_ms={out.metadata.get('quant_stat_ms', 0.0):.3f} (expect 0.0)")
+            print(f"  chunked exact match: {'yes' if chunk_eq else 'NO'}")
+            print(f"  max recon err: {max_recon_err:.3e} (<= 0.55 * max_scale={max_group_scale * 0.55:.3e})")
+            print(f"  Result: {'PASSED' if passed else 'FAILED'}")
+
+    return all_passed
+
+
+def validate_dynamic_cuda_graph(
+    num_params: int = 100_000,
+    slot_capacity: int = 4096,
+    verbose: bool = True,
+) -> bool:
+    """Validate FULL dynamic L2 + stateless DP noise + per-group quant captures into CUDA Graph."""
+    if not check_triton_available():
+        return True
+
+    device = torch.device("cuda")
+    bundle_count = (num_params + slot_capacity - 1) // slot_capacity
+    total_slots = bundle_count * slot_capacity
+
+    flat = torch.randn(num_params, device=device, dtype=torch.bfloat16)
+    packed_out = torch.empty(total_slots, dtype=torch.int8, device=device)
+    group_scales_out = torch.empty(total_slots // 4096, dtype=torch.float32, device=device)
+    ws = FPUWorkspace(device)
+
+    config = FusedUpdateConfig(
+        clip_norm=1.0,
+        noise_multiplier=0.1,
+        quant_bits=8,
+        physical_quantized_output=True,
+        noise_seed=2026,
+        stateless_noise=True,
+        quant_group_size=4096,
+    )
+
+    # Warmup / compile / autotune before capture
+    for _ in range(3):
+        fused_private_update_triton_v2(
+            flat, config, bundle_count, slot_capacity,
+            packed_out=packed_out, workspace=ws, group_scales_out=group_scales_out,
+            sync_metadata=False,
+        )
+    torch.cuda.synchronize()
+
+    # Capture FULL dynamic pipeline (dynamic L2 norm -> clip -> noise -> group quant -> int8 pack)
+    g = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g):
+        fused_private_update_triton_v2(
+            flat, config, bundle_count, slot_capacity,
+            packed_out=packed_out, workspace=ws, group_scales_out=group_scales_out,
+            sync_metadata=False,
+        )
+    torch.cuda.synchronize()
+
+    # Mutate input in-place with a completely different magnitude & replay graph
+    flat.copy_(torch.randn(num_params, device=device, dtype=torch.bfloat16) * 5.0)
+    g.replay()
+    torch.cuda.synchronize()
+    graph_packed = packed_out.clone().reshape(bundle_count, slot_capacity)
+    graph_scales = group_scales_out.clone()
+
+    # Compare against eager execution on the mutated input
+    eager = fused_private_update_triton_v2(
+        flat, config, bundle_count, slot_capacity, measure_time=False,
+    )
+    packed_match = bool(torch.equal(graph_packed, eager.packed_slots))
+    scales_match = bool(torch.equal(graph_scales, eager.metadata["group_scales"]))
+    passed = packed_match and scales_match
+
+    if verbose:
+        print("\n--- Full Dynamic CUDA Graph Capture Test ---")
+        print(f"  Packed int8 matches eager after in-place input update: {'yes' if packed_match else 'NO'}")
+        print(f"  Group scales match eager: {'yes' if scales_match else 'NO'}")
+        print(f"  Result: {'PASSED' if passed else 'FAILED'}")
+
+    return passed
+
+
+def validate_zero_noise_bytes_and_large_offset_rng(verbose: bool = True) -> bool:
+    """Verify noise_bytes==0 when noise is off, 64-bit RNG streams don't wrap past 2^33,
+    and hardware-SFU Box-Muller produces finite standard normal N(0, 1) samples."""
+    if not check_triton_available():
+        return True
+
+    device = torch.device("cuda")
+    flat = torch.randn(8192, device=device, dtype=torch.float32)
+    cfg = FusedUpdateConfig(clip_norm=1.0, noise_multiplier=0.0, quant_bits=8)
+    out = fused_private_update_triton_v2(flat, cfg, 2, 4096, measure_time=True)
+    zero_bytes_ok = int(out.metadata.get("noise_bytes", -1)) == 0
+
+    # Check 64-bit collision-free Philox streams across the 2^33 (8.59B) boundary
+    n_low = materialize_stateless_noise_triton(4096, seed=42, device=device, base_offset=0)
+    n_high = materialize_stateless_noise_triton(4096, seed=42, device=device, base_offset=1 << 33)
+    n_high_repeat = materialize_stateless_noise_triton(4096, seed=42, device=device, base_offset=1 << 33)
+    distinct_ok = bool(not torch.equal(n_low, n_high))
+    deterministic_ok = bool(torch.equal(n_high, n_high_repeat))
+
+    # Statistical sanity check on 1M samples for both Philox-4x32-10 and Philox-4x32-7
+    dist_ok = True
+    stat_lines = []
+    for rounds in (10, 7):
+        sample = materialize_stateless_noise_triton(1_048_576, seed=2026, device=device, rng_rounds=rounds)
+        all_finite = bool(torch.isfinite(sample).all().item())
+        mean_val = float(sample.mean().item())
+        std_val = float(sample.std().item())
+        ok_r = all_finite and abs(mean_val) < 0.01 and abs(std_val - 1.0) < 0.01
+        dist_ok = dist_ok and ok_r
+        stat_lines.append(f"  Philox-r{rounds} (1M samples): finite={all_finite}, mean={mean_val:+.5f}, std={std_val:.5f}")
+
+    passed = zero_bytes_ok and distinct_ok and deterministic_ok and dist_ok
+
+    if verbose:
+        print("\n--- Zero Noise Bytes, 64-Bit RNG & Gaussian Distribution Test ---")
+        print(f"  noise_bytes==0 when noise disabled: {'yes' if zero_bytes_ok else 'NO'}")
+        print(f"  Offset 0 vs 2^33 (8.59B) distinct: {'yes' if distinct_ok else 'NO'}")
+        print(f"  Offset 2^33 deterministic: {'yes' if deterministic_ok else 'NO'}")
+        for line in stat_lines:
+            print(line)
+        print(f"  Result: {'PASSED' if passed else 'FAILED'}")
+
+    return passed
+
+
 def create_test_state_dict(
     model_type: str = "tiny_cnn",
     seed: int = 42,
@@ -1026,29 +1344,23 @@ def run_validation_suite(
     if not validate_slot_packing(flat, 2, 4096, verbose=verbose):
         all_passed = False
 
-    if not validate_edge_cases(verbose=verbose):
-        all_passed = False
-
-    if not validate_quant_stat_folding(verbose=verbose):
-        all_passed = False
-
-    if not validate_large_scale_readiness(verbose=verbose):
-        all_passed = False
-
-    if not validate_physical_int8_output(verbose=verbose):
-        all_passed = False
-
-    if not validate_stateless_noise_reproducibility(verbose=verbose):
-        all_passed = False
-
-    if not validate_fixed_quant_scale_fast_path(verbose=verbose):
-        all_passed = False
-
-    if not validate_chunked_v2_paths(verbose=verbose):
-        all_passed = False
-
-    if not validate_stream_to_cpu_matches_full_output(verbose=verbose):
-        all_passed = False
+    for test_fn in (
+        validate_edge_cases,
+        validate_quant_stat_folding,
+        validate_large_scale_readiness,
+        validate_physical_int8_output,
+        validate_stateless_noise_reproducibility,
+        validate_fixed_quant_scale_fast_path,
+        validate_chunked_v2_paths,
+        validate_stream_to_cpu_matches_full_output,
+        validate_bf16_fp16_native_input,
+        validate_physical_int4_and_int16_output,
+        validate_per_group_online_quant,
+        validate_dynamic_cuda_graph,
+        validate_zero_noise_bytes_and_large_offset_rng,
+    ):
+        if not test_fn(verbose=verbose):
+            all_passed = False
 
     if verbose:
         print(f"\n{'='*50}")

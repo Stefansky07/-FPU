@@ -26,8 +26,40 @@ import torch
 
 from .types import FusedUpdateConfig, FusedUpdateOutput, KernelMetrics
 from .torch_ref import fused_private_update_ref, flatten_state_dict
-from .triton_kernel import fused_private_update_triton, fused_private_update_triton_v2
+from .triton_kernel import (
+    FPUWorkspace,
+    fused_private_update_triton,
+    fused_private_update_triton_v2,
+    unpack_int4_slots,
+)
 from .validate import check_triton_available, create_test_state_dict
+
+
+def _flatten_state_dict_preserve_dtype(
+    state_dict: Dict[str, torch.Tensor],
+    device: torch.device,
+) -> torch.Tensor:
+    """Flatten state_dict to CUDA while preserving BF16/FP16/FP32 without an extra FP32 copy."""
+    if not state_dict:
+        return torch.empty(0, dtype=torch.float32, device=device)
+    if len(state_dict) == 1:
+        t = next(iter(state_dict.values())).detach().reshape(-1)
+        if t.dtype not in (torch.float32, torch.bfloat16, torch.float16):
+            t = t.float()
+        if not t.is_cuda or t.device != device:
+            t = t.to(device)
+        if not t.is_contiguous():
+            t = t.contiguous()
+        return t
+    parts = []
+    dtypes = set()
+    for tensor in state_dict.values():
+        t = tensor.detach().reshape(-1)
+        dtypes.add(t.dtype)
+        parts.append(t)
+    if len(dtypes) == 1 and next(iter(dtypes)) in (torch.float32, torch.bfloat16, torch.float16):
+        return torch.cat(parts).to(device).contiguous()
+    return torch.cat([p.float() for p in parts]).to(device).contiguous()
 
 
 # ============================================================================
@@ -175,6 +207,7 @@ def benchmark_kernel(
     try:
         # --- Select implementation ---
         flat_gpu = None
+        workspace = None
         if backend == "triton":
             def run_kernel(measure_time: bool = False) -> FusedUpdateOutput:
                 return fused_private_update_triton(
@@ -182,16 +215,31 @@ def benchmark_kernel(
                     measure_time=measure_time,
                 )
         elif backend == "triton_v2":
-            flat_gpu = flatten_state_dict(state_dict).to(device)
+            flat_gpu = _flatten_state_dict_preserve_dtype(state_dict, device)
             packed_out = None
             noise_buffer = None
+            group_scales_out = None
+            workspace = FPUWorkspace(device)
             if reuse_buffers:
                 total_slots = bundle_count * slot_capacity
-                use_physical_int8 = (
-                    config.physical_quantized_output and config.quant_bits == 8
-                )
-                out_dtype = torch.int8 if use_physical_int8 else torch.float32
-                packed_out = torch.empty(total_slots, dtype=out_dtype, device=device)
+                if config.physical_quantized_output and config.quant_bits == 8:
+                    out_dtype = torch.int8
+                    out_numel = total_slots
+                elif config.physical_quantized_output and config.quant_bits == 16:
+                    out_dtype = torch.int16
+                    out_numel = total_slots
+                elif config.physical_quantized_output and config.quant_bits == 4:
+                    out_dtype = torch.uint8
+                    out_numel = total_slots // 2
+                else:
+                    out_dtype = torch.float32
+                    out_numel = total_slots
+                packed_out = torch.empty(out_numel, dtype=out_dtype, device=device)
+
+                if config.quant_bits > 0 and config.quant_group_size is not None:
+                    num_groups = (total_slots + config.quant_group_size - 1) // config.quant_group_size
+                    group_scales_out = torch.empty(num_groups, dtype=torch.float32, device=device)
+
                 if config.noise_multiplier > 0 and not config.stateless_noise:
                     if config.noise_seed is not None:
                         gen = torch.Generator(device=device)
@@ -209,7 +257,11 @@ def benchmark_kernel(
                 return fused_private_update_triton_v2(
                     flat_gpu, config, bundle_count, slot_capacity,
                     measure_time=measure_time,
-                    noise=noise_buffer, packed_out=packed_out,
+                    noise=noise_buffer,
+                    packed_out=packed_out,
+                    workspace=workspace if reuse_buffers else None,
+                    group_scales_out=group_scales_out,
+                    sync_metadata=measure_time,
                 )
         elif backend == "torch_ref":
             def run_kernel(measure_time: bool = False) -> FusedUpdateOutput:
@@ -225,7 +277,7 @@ def benchmark_kernel(
             _ = run_kernel(measure_time=False)
         torch.cuda.synchronize()
 
-        # --- Optional CUDA Graph replay path ---
+        # --- Optional CUDA Graph replay path (supports FULL dynamic L2 + quant scales!) ---
         cuda_graph_enabled = False
         cuda_graph_error = ""
         cuda_graph = None
@@ -233,20 +285,16 @@ def benchmark_kernel(
             graph_requirements_ok = (
                 backend == "triton_v2"
                 and reuse_buffers
-                and config.fixed_clip_scale is not None
-                and (config.quant_bits <= 0 or config.fixed_quant_scale is not None)
                 and not config.chunk_quant_scale
             )
             if not graph_requirements_ok:
                 cuda_graph_error = (
                     "CUDA Graph requires backend=triton_v2, reuse_buffers=True, "
-                    "fixed_clip_scale, fixed_quant_scale for quantized runs, and "
-                    "chunk_quant_scale=False"
+                    "and chunk_quant_scale=False"
                 )
             else:
                 try:
-                    # Compile kernels before capture so graph setup measures replay
-                    # overhead rather than first-use compilation.
+                    # Ensure autotune & JIT compilation finish before graph capture.
                     _ = run_kernel(measure_time=False)
                     torch.cuda.synchronize()
                     cuda_graph = torch.cuda.CUDAGraph()
@@ -260,7 +308,10 @@ def benchmark_kernel(
 
         # --- Peak memory (single run after warmup) ---
         torch.cuda.reset_peak_memory_stats(device)
-        _ = run_kernel(measure_time=False)
+        if cuda_graph_enabled and cuda_graph is not None:
+            cuda_graph.replay()
+        else:
+            _ = run_kernel(measure_time=False)
         torch.cuda.synchronize()
         peak_memory_bytes = torch.cuda.max_memory_allocated(device)
 
@@ -294,6 +345,7 @@ def benchmark_kernel(
         meta = measured_output.metadata
 
         input_bytes = meta.get("input_bytes", num_params * 4)
+        hbm_bytes = meta.get("hbm_bytes", input_bytes + measured_output.packed_slots.numel() * measured_output.packed_slots.element_size())
         logical_quant_payload_bytes = meta.get("logical_quantized_payload_bytes", 0)
 
         # Inspect actual output tensor
@@ -304,14 +356,16 @@ def benchmark_kernel(
         if (
             measure_output_quality
             and config.physical_quantized_output
-            and config.quant_bits == 8
-            and packed.dtype == torch.int8
+            and config.quant_bits in (4, 8, 16)
             and num_params > 0
         ):
-            payload = packed.reshape(-1)[:num_params]
-            qmin_i8 = -(2 ** (config.quant_bits - 1))
-            qmax_i8 = 2 ** (config.quant_bits - 1) - 1
-            saturation_count = int(((payload == qmin_i8) | (payload == qmax_i8)).sum().item())
+            if config.quant_bits == 4 and packed.dtype == torch.uint8:
+                payload = unpack_int4_slots(packed).reshape(-1)[:num_params]
+            else:
+                payload = packed.reshape(-1)[:num_params]
+            qmin_i = -(2 ** (config.quant_bits - 1))
+            qmax_i = 2 ** (config.quant_bits - 1) - 1
+            saturation_count = int(((payload == qmin_i) | (payload == qmax_i)).sum().item())
             saturation_rate = saturation_count / num_params
 
         # Logical output bytes: what the compressed payload would be
@@ -330,15 +384,24 @@ def benchmark_kernel(
         fused_op_ms = meta.get("fused_operator_ms", 0.0)
         quant_stat_ms = meta.get("quant_stat_ms", 0.0)
         pack_ms = meta.get("pack_ms", 0.0)
+        effective_hbm_gbps = (
+            round((hbm_bytes / 1e9) / (cuda_mean / 1e3), 1) if cuda_mean > 0 else 0.0
+        )
+        params_per_sec_b = (
+            round((num_params / 1e9) / (cuda_mean / 1e3), 2) if cuda_mean > 0 else 0.0
+        )
 
         results: Dict[str, Any] = {
             # Configuration
             "backend": backend,
+            "input_dtype": meta.get("input_dtype", "float32"),
             "clip_norm": config.clip_norm,
             "noise_multiplier": config.noise_multiplier,
             "quant_bits": config.quant_bits,
+            "quant_group_size": config.quant_group_size,
             "physical_quantized_output": config.physical_quantized_output,
             "stateless_noise": config.stateless_noise,
+            "rng_rounds": config.rng_rounds,
             "noise_seed": config.noise_seed,
             "fixed_quant_scale": config.fixed_quant_scale,
             "fixed_clip_scale": config.fixed_clip_scale,
@@ -373,6 +436,7 @@ def benchmark_kernel(
             # Kernel metadata (from single measured run)
             "kernel_launch_count": meta.get("kernel_launch_count", 0),
             "fused_operator_ms": fused_op_ms,
+            "clip_ms": meta.get("clip_ms", 0.0),
             "quant_stat_ms": quant_stat_ms,
             "quant_stat_source": meta.get("quant_stat_source", "none"),
             "quant_abs_max": meta.get("quant_abs_max", 0.0),
@@ -393,11 +457,13 @@ def benchmark_kernel(
             "packed_element_size": packed.element_size(),
             "saturation_count": saturation_count,
             "saturation_rate": saturation_rate,
-            # Byte-accurate I/O stats
+            # Byte-accurate I/O & HBM stats
             "input_bytes": input_bytes,
             "input_mb": round(input_bytes / 1e6, 3),
             "actual_output_bytes": actual_output_bytes,
             "actual_output_mb": round(actual_output_bytes / 1e6, 3),
+            "hbm_bytes": hbm_bytes,
+            "hbm_gb": round(hbm_bytes / 1e9, 3),
             "logical_output_bytes": logical_output_bytes,
             "logical_output_mb": round(logical_output_bytes / 1e6, 3),
             "logical_quantized_payload_bytes": logical_quant_payload_bytes,
@@ -406,10 +472,12 @@ def benchmark_kernel(
             "compression_ratio": round(
                 input_bytes / max(actual_output_bytes, 1), 3
             ),
-            # Bandwidth (based on actual physical bytes transferred)
+            # Bandwidth & throughput
             "bandwidth_gbps": round(
                 ((input_bytes + actual_output_bytes) / 1e9) / (cuda_mean / 1e3), 1
             ) if cuda_mean > 0 else 0.0,
+            "effective_hbm_gbps": effective_hbm_gbps,
+            "params_per_sec_b": params_per_sec_b,
             # Memory
             "peak_memory_mb": round(peak_memory_bytes / 1e6, 1),
             # GPU environment
@@ -428,7 +496,7 @@ def benchmark_kernel(
             results["_flag_quant_stat_hot"] = (
                 f"quant_stat_ms={quant_stat_ms:.2f} ms is "
                 f"{quant_stat_ms / fused_op_ms * 100:.1f}% of fused_operator_ms "
-                f"— candidate for fusion optimization"
+                f"— consider --quant-group-size 4096 for single-pass online quantization"
             )
 
         if verbose:
@@ -443,10 +511,11 @@ def benchmark_kernel(
 
 def _print_benchmark_summary(r: Dict[str, Any]) -> None:
     """Pretty-print benchmark results."""
-    print(f"\nBenchmark ({r['backend']}):")
+    print(f"\nBenchmark ({r['backend']}, input={r.get('input_dtype', 'float32')}):")
     print(f"  Params: {r['num_params']:,}")
     print(f"  Bundles: {r['bundle_count']}, Slot capacity: {r['slot_capacity']}")
-    print(f"  Physical quant output: {r['physical_quantized_output']}")
+    print(f"  Physical quant output: {r['physical_quantized_output']} (q={r['quant_bits']}, group={r.get('quant_group_size')})")
+    print(f"  CUDA Graph: requested={r['cuda_graph_requested']}, enabled={r['cuda_graph_enabled']}")
     print(f"  CUDA event timing ({r['num_iterations']} iters, {r['num_warmup']} warmup):")
     print(f"    Mean:   {r['cuda_mean_ms']:.3f} ms")
     print(f"    Median: {r['cuda_median_ms']:.3f} ms")
@@ -457,23 +526,27 @@ def _print_benchmark_summary(r: Dict[str, Any]) -> None:
     print(f"  Wall clock mean: {r['wall_mean_ms']:.3f} ms")
     print(f"  Kernel launches: {r['kernel_launch_count']}")
     print(f"  Timing breakdown (single measured run):")
+    print(f"    clip_ms (L2):      {r.get('clip_ms', 0.0):.3f}")
     print(f"    fused_operator_ms: {r['fused_operator_ms']:.3f}")
-    print(f"    quant_stat_ms:     {r['quant_stat_ms']:.3f}")
+    print(f"    quant_stat_ms:     {r['quant_stat_ms']:.3f} ({r['quant_stat_source']})")
     print(f"    packing_ms:        {r['packing_ms']:.3f}")
-    print(f"    noise_ms:          {r['noise_ms']:.3f}")
+    print(f"    noise_ms:          {r['noise_ms']:.3f} ({r['noise_source']})")
     print(f"  Output tensor:")
     print(f"    dtype={r['output_dtype']}, format={r['output_format']}")
     print(f"    shape={r['packed_shape']}, numel={r['packed_numel']}")
     print(f"    element_size={r['packed_element_size']} bytes")
     if r.get("measure_output_quality"):
         print(f"    saturation_rate={r.get('saturation_rate', 0.0):.4%}")
-    print(f"  I/O bytes (actual physical):")
+    print(f"  I/O & HBM traffic:")
     print(f"    input_mb:          {r['input_mb']:.3f}")
     print(f"    actual_output_mb:  {r['actual_output_mb']:.3f}")
     print(f"    logical_output_mb: {r['logical_output_mb']:.3f}")
+    print(f"    hbm_gb (all pass): {r.get('hbm_gb', 0.0):.3f} GB")
     print(f"    compression_ratio: {r['compression_ratio']:.2f}x")
-    print(f"  Bandwidth: {r['bandwidth_gbps']:.1f} GB/s")
-    print(f"  Peak memory: {r['peak_memory_mb']:.1f} MB")
+    print(f"  I/O Bandwidth:       {r['bandwidth_gbps']:.1f} GB/s")
+    print(f"  Effective HBM BW:    {r.get('effective_hbm_gbps', 0.0):.1f} GB/s")
+    print(f"  Throughput:          {r.get('params_per_sec_b', 0.0):.2f} B params/s")
+    print(f"  Peak memory:         {r['peak_memory_mb']:.1f} MB")
     if r.get("_warning_high_cv"):
         print(f"  [WARN] {r['_warning_high_cv']}")
     if r.get("_flag_quant_stat_hot"):
@@ -705,8 +778,9 @@ def benchmark_param_sweep(
             for rb in reuse_buffers_list:
                 for cw in client_weights:
                     for pq in physical_quant_list:
-                        # physical_quantized_output only valid with quant_bits=8
-                        if pq and qb != 8:
+                        if pq and qb not in (4, 8, 16):
+                            continue
+                        if pq and qb == 4 and (sc % 2 != 0):
                             continue
                         combos.append((sc, qb, rb, cw, pq))
 
@@ -785,16 +859,17 @@ def save_sweep_results(
     csv_columns = [
         "sweep_slot_capacity", "sweep_quant_bits", "sweep_reuse_buffers",
         "sweep_client_weight", "sweep_physical_quant",
+        "input_dtype", "quant_group_size",
         "stateless_noise", "fixed_quant_scale", "chunk_size",
         "fixed_clip_scale", "chunk_quant_scale", "pack_block_size",
         "chunk_count", "cuda_graph_requested", "cuda_graph_enabled",
         "measure_output_quality", "saturation_rate", "saturation_count",
         "cuda_mean_ms", "cuda_median_ms", "cuda_std_ms", "cuda_p90_ms",
         "cuda_cv_pct", "kernel_launch_count",
-        "fused_operator_ms", "quant_stat_ms", "packing_ms",
-        "input_mb", "actual_output_mb", "logical_output_mb",
+        "clip_ms", "fused_operator_ms", "quant_stat_ms", "packing_ms",
+        "input_mb", "actual_output_mb", "logical_output_mb", "hbm_gb",
         "output_dtype", "output_format", "compression_ratio",
-        "bandwidth_gbps", "peak_memory_mb",
+        "bandwidth_gbps", "effective_hbm_gbps", "params_per_sec_b", "peak_memory_mb",
     ]
     with open(csv_path, "w", newline="") as f:
         writer = csv.DictWriter(f, fieldnames=csv_columns, extrasaction="ignore")

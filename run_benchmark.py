@@ -89,7 +89,20 @@ def main():
     parser.add_argument(
         "--physical-quant-output",
         action="store_true",
-        help="Enable physical int8 quantized output (requires --quant-bits 8)",
+        help="Enable physical quantized integer output (supports --quant-bits 4, 8, or 16)",
+    )
+    parser.add_argument(
+        "--input-dtype",
+        choices=["fp32", "bf16", "fp16"],
+        default="fp32",
+        help="Input tensor dtype for synthetic/v2 benchmarks (default: fp32; use bf16 for Qwen3-14B)",
+    )
+    parser.add_argument(
+        "--quant-group-size",
+        type=int,
+        choices=[1024, 2048, 4096],
+        default=None,
+        help="Online single-pass per-group dynamic quantization size (eliminates Pass 2 even with DP noise)",
     )
     parser.add_argument(
         "--noise-seed",
@@ -100,7 +113,14 @@ def main():
     parser.add_argument(
         "--stateless-noise",
         action="store_true",
-        help="Generate DP noise inside Triton kernels with tl.randn(seed, offset)",
+        help="Generate DP noise inside Triton kernels with 64-bit-safe Philox-4x32 + hardware SFU Box-Muller",
+    )
+    parser.add_argument(
+        "--rng-rounds",
+        type=int,
+        default=10,
+        choices=[7, 8, 9, 10],
+        help="Philox-4x32 rounds for stateless DP noise (10=standard, 7=BigCrush-verified fast path)",
     )
     parser.add_argument(
         "--fixed-quant-scale",
@@ -140,18 +160,18 @@ def main():
     parser.add_argument(
         "--reuse-buffers",
         action="store_true",
-        help="Reuse triton_v2 output/noise buffers across benchmark iterations",
+        help="Reuse triton_v2 output/noise/workspace buffers across benchmark iterations",
     )
     parser.add_argument(
         "--cuda-graph",
         action="store_true",
-        help="Replay graph-captured triton_v2 pack-only benchmark when requirements are met",
+        help="Capture and replay triton_v2 in a CUDA Graph (supports full dynamic L2 + quant scales)",
     )
     parser.add_argument(
         "--stream-output-dir",
         type=str,
         default=None,
-        help="Stream fixed-scale physical int8 chunks to this directory instead of running timing loop",
+        help="Stream fixed-scale/per-group physical quantized chunks to this directory",
     )
     parser.add_argument(
         "--stream-prefix",
@@ -162,7 +182,7 @@ def main():
     parser.add_argument(
         "--measure-output-quality",
         action="store_true",
-        help="Compute extra int8 payload quality metrics such as saturation rate",
+        help="Compute extra quantized payload quality metrics such as saturation rate",
     )
     parser.add_argument(
         "--lock-clocks",
@@ -251,17 +271,35 @@ def main():
             # Single model benchmark
             from fpu.validate import create_test_state_dict
             from fpu.types import FusedUpdateConfig
+            from fpu.benchmark import _flatten_state_dict_preserve_dtype
+
+            dtype_map = {
+                "fp32": torch.float32,
+                "bf16": torch.bfloat16,
+                "fp16": torch.float16,
+            }
+            target_dtype = dtype_map[args.input_dtype]
 
             if args.synthetic_params is not None:
                 if args.synthetic_params < 0:
                     raise ValueError("--synthetic-params must be non-negative")
-                gen = torch.Generator()
+                # Allocate directly on GPU in target dtype to avoid host RAM bloat on 14B+ runs
+                gen = torch.Generator(device="cuda")
                 gen.manual_seed(2026)
-                state_dict = {"flat": torch.randn(args.synthetic_params, generator=gen)}
-                model_name = f"synthetic_{args.synthetic_params}"
+                state_dict = {
+                    "flat": torch.randn(
+                        args.synthetic_params,
+                        generator=gen,
+                        device="cuda",
+                        dtype=target_dtype,
+                    )
+                }
+                model_name = f"synthetic_{args.synthetic_params}_{args.input_dtype}"
             else:
                 state_dict = create_test_state_dict(args.model)
-                model_name = args.model
+                if target_dtype != torch.float32:
+                    state_dict = {k: v.to(dtype=target_dtype) for k, v in state_dict.items()}
+                model_name = f"{args.model}_{args.input_dtype}"
 
             num_params = sum(t.numel() for t in state_dict.values())
             bundle_count = (num_params + args.slot_capacity - 1) // args.slot_capacity
@@ -274,17 +312,18 @@ def main():
                 physical_quantized_output=args.physical_quant_output,
                 noise_seed=args.noise_seed,
                 stateless_noise=args.stateless_noise,
+                rng_rounds=args.rng_rounds,
                 fixed_quant_scale=args.fixed_quant_scale,
                 fixed_clip_scale=args.fixed_clip_scale,
+                quant_group_size=args.quant_group_size,
                 chunk_size=args.chunk_size,
                 chunk_quant_scale=args.chunk_quant_scale,
                 pack_block_size=args.pack_block_size,
             )
             if args.stream_output_dir:
-                from fpu.torch_ref import flatten_state_dict
                 from fpu.triton_kernel import fused_private_update_triton_v2_stream_to_cpu
 
-                flat_gpu = flatten_state_dict(state_dict).to("cuda")
+                flat_gpu = _flatten_state_dict_preserve_dtype(state_dict, torch.device("cuda"))
                 stream_meta = fused_private_update_triton_v2_stream_to_cpu(
                     flat_gpu,
                     config,
@@ -313,6 +352,7 @@ def main():
                 print(f"  Output bytes: {stream_meta['output_bytes']:,}")
                 print(f"  CUDA total ms: {stream_meta['cuda_total_ms']:.3f}")
                 print(f"  Write total ms: {stream_meta['write_total_ms']:.3f}")
+                print(f"  Wall total ms: {stream_meta['wall_total_ms']:.3f}")
                 print(f"  Metadata saved to: {filepath}")
                 return
 
@@ -333,14 +373,15 @@ def main():
             # Save results
             output_dir = Path(args.output)
             output_dir.mkdir(parents=True, exist_ok=True)
-            phys = "_physint8" if args.physical_quant_output else ""
+            phys = f"_physint{args.quant_bits}" if args.physical_quant_output else ""
             stateless = "_stateless" if args.stateless_noise else ""
             fixed = "_fixedscale" if args.fixed_quant_scale is not None else ""
+            grp = f"_grp{args.quant_group_size}" if args.quant_group_size else ""
             chunk = f"_chunk{args.chunk_size}" if args.chunk_size else ""
             graph = "_cudagraph" if args.cuda_graph else ""
             filename = (
                 f"benchmark_{model_name}_{args.backend}"
-                f"_q{args.quant_bits}{phys}{stateless}{fixed}{chunk}{graph}"
+                f"_q{args.quant_bits}{phys}{grp}{stateless}{fixed}{chunk}{graph}"
                 f"_{time.strftime('%Y%m%d_%H%M%S')}.json"
             )
             filepath = output_dir / filename
