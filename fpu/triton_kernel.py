@@ -429,7 +429,7 @@ def _sub_cast_and_partial_l2_persistent_kernel(
     n_elements,
     n_bucket,
     dtype_id,
-    OUT_DTYPE_ID: tl.constexpr,  # 0=fp32, 1=fp16, 2=bf16
+    OUT_DTYPE_ID: tl.constexpr,  # 0=fp32, 1=bf16, 2=fp16 (matches _dtype_id)
     BLOCK_SIZE: tl.constexpr,
 ):
     """Upstream fused update generator: out = cast(local - global, out_dtype) + partial L2 / abs_max.
@@ -453,9 +453,9 @@ def _sub_cast_and_partial_l2_persistent_kernel(
         loc = tl.load(local_ptr + tile_start + local_offs, eviction_policy="evict_first").to(tl.float32)
         glb = tl.load(global_ptr + tile_start + local_offs, eviction_policy="evict_first").to(tl.float32)
         diff = loc - glb
-        if OUT_DTYPE_ID == 2:
+        if OUT_DTYPE_ID == 1:
             diff_out = diff.to(tl.bfloat16)
-        elif OUT_DTYPE_ID == 1:
+        elif OUT_DTYPE_ID == 2:
             diff_out = diff.to(tl.float16)
         else:
             diff_out = diff
@@ -483,9 +483,9 @@ def _sub_cast_and_partial_l2_persistent_kernel(
                 eviction_policy="evict_first",
             ).to(tl.float32)
             diff = loc - glb
-            if OUT_DTYPE_ID == 2:
+            if OUT_DTYPE_ID == 1:
                 diff_out = diff.to(tl.bfloat16)
-            elif OUT_DTYPE_ID == 1:
+            elif OUT_DTYPE_ID == 2:
                 diff_out = diff.to(tl.float16)
             else:
                 diff_out = diff

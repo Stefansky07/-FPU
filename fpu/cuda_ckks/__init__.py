@@ -235,7 +235,9 @@ class GPUCKKSContext:
             raise ValueError(f"CKKS mode expects shape [B, {SLOTS}], got {tuple(slots.shape)}")
         slots_gpu = slots.to(device=self.device, dtype=torch.float64, non_blocking=True)
         spectrum = torch.cat([slots_gpu, torch.flip(slots_gpu, dims=[1])], dim=1)
-        ifft_out = torch.fft.ifft(spectrum, dim=1).contiguous()
+        # PyTorch 对实输入调用 torch.fft.ifft 会返回带惰性共轭标记(is_conj)的张量，
+        # 必须 resolve_conj() 把共轭真正落盘到显存，否则裸 CUDA data_ptr 读到的虚部符号相反！
+        ifft_out = torch.fft.ifft(spectrum, dim=1).resolve_conj().contiguous()
         eff_scale = self.scale if scale is None else float(scale)
         return self.ext.ckks_encode_post_ifft(
             ifft_out, self.twist_cos, self.twist_sin, self.primes, eff_scale
