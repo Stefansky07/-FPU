@@ -96,13 +96,14 @@ class CKKSKeyPair:
 
 @dataclass
 class CKKSCiphertext:
-    """NTT 域存储的批量 RNS-CKKS 密文，对应 B 个 4096 槽位 bundle。"""
+    """NTT 域存储的批量 RNS-CKKS / 系数打包密文。"""
 
     c0_ntt: torch.Tensor   # [B, L, N] int64 (uint64 storage)
     c1_ntt: torch.Tensor   # [B, L, N] int64
     scale: float
     num_bundles: int
-    slots: int = SLOTS
+    slots: int = POLY_N
+    encoding: str = "coeff"  # "coeff" (8192 reals/ct) | "ckks" (4096 real slots/ct)
 
     @property
     def nbytes(self) -> int:
@@ -110,23 +111,38 @@ class CKKSCiphertext:
 
 
 class GPUCKKSContext:
-    """全 GPU 加法同态 RNS-CKKS 上下文（N=8192, slots=4096, 2×60-bit RNS 素数）。
+    """全 GPU 加法同态 RNS-CKKS / 系数打包上下文（N=8192, 2×60-bit RNS 素数）。
+
+    支持两种编码模式：
+    - `encoding="coeff"`（**默认，面向纯加法 FedAvg 推荐**）：
+      直接把 8192 个实数写进多项式系数 `m(X) = sum round(S*y_j) X^j`。
+      相比 CKKS 槽位模式：每密文容量翻倍（8192 vs 4096）、密文数与未压缩字节减半、
+      彻底省去编码 IFFT 与解码 FFT，并且加密路径使用单趟超级融合核 + 3-NTT。
+      （注意：系数打包仅支持加法同态聚合，不支持密文逐槽位乘法。）
+    - `encoding="ckks"`（标准 CKKS 槽位兼容模式，每密文 4096 实数槽位）：
+      保留标准 Canonical Embedding（cuFFT IFFT/FFT + 3-NTT 线性优化）。
 
     典型用法（与 FPU v0.2.0 零拷贝对接）：
-        >>> ctx = GPUCKKSContext(scale=2**40, device="cuda")
+        >>> ctx = GPUCKKSContext(scale=2**40, encoding="coeff", device="cuda")
         >>> keys = ctx.keygen(seed=2026)
-        >>> ct1 = ctx.encrypt(fpu_out1.packed_slots, keys, seed=1)
-        >>> ct2 = ctx.encrypt(fpu_out2.packed_slots, keys, seed=2)
+        >>> ct1 = ctx.encrypt(packed_8192_c1, keys, seed=1)
+        >>> ct2 = ctx.encrypt(packed_8192_c2, keys, seed=2)
         >>> agg_ct = ctx.add([ct1, ct2])
-        >>> agg_slots = ctx.decrypt(agg_ct, keys)  # [B, 4096] float32，全程驻留 GPU！
+        >>> agg_vals = ctx.decrypt(agg_ct, keys)  # [B, 8192] float32，全程驻留 GPU！
     """
 
     def __init__(
         self,
         scale: float = float(1 << 40),
+        encoding: str = "coeff",
         device: str | torch.device = "cuda",
         verbose_build: bool = False,
     ) -> None:
+        enc = encoding.strip().lower()
+        if enc not in ("coeff", "ckks"):
+            raise ValueError(f"Unsupported encoding={encoding!r}; choose 'coeff' or 'ckks'")
+        self.encoding = enc
+        self.slots = POLY_N if enc == "coeff" else SLOTS
         self.device = torch.device(device)
         if self.device.type != "cuda":
             raise ValueError(f"GPUCKKSContext requires a CUDA device, got {self.device}")
@@ -172,7 +188,7 @@ class GPUCKKSContext:
         self.inv_n_mod_q = torch.tensor(inv_n_list, **i64_opts).contiguous()
         self.inv_n_shoup = torch.tensor(inv_n_shoup_list, **i64_opts).contiguous()
 
-        # CKKS 扭转因子表：cos(pi * n / N), sin(pi * n / N) (FP64 保证 40+ bit 编码精度)
+        # CKKS 扭转因子表：cos(pi * n / N), sin(pi * n / N)（仅 encoding="ckks" 使用）
         angles = torch.arange(POLY_N, dtype=torch.float64, device=self.device) * (math.pi / POLY_N)
         self.twist_cos = torch.cos(angles).contiguous()
         self.twist_sin = torch.sin(angles).contiguous()
@@ -213,52 +229,79 @@ class GPUCKKSContext:
         )
         return CKKSKeyPair(sk_ntt=sk_ntt, pk0_ntt=pk0_ntt, pk1_ntt=pk1_ntt)
 
-    def _encode_rns(self, slots: torch.Tensor, scale: Optional[float] = None) -> torch.Tensor:
+    def _encode_rns_ckks(self, slots: torch.Tensor, scale: Optional[float] = None) -> torch.Tensor:
         """将 [B, 4096] 实数槽位编码为系数域 RNS 整数多项式 m_rns [B, L, 8192]（尚未做 NTT）。"""
         if slots.dim() != 2 or slots.size(1) != SLOTS:
-            raise ValueError(f"Expected slots tensor of shape [B, {SLOTS}], got {tuple(slots.shape)}")
+            raise ValueError(f"CKKS mode expects shape [B, {SLOTS}], got {tuple(slots.shape)}")
         slots_gpu = slots.to(device=self.device, dtype=torch.float64, non_blocking=True)
-        # 构造共轭对称频谱 Z[k] = z_k, Z[N-1-k] = z_k（实数槽位下共轭等于自身）
         spectrum = torch.cat([slots_gpu, torch.flip(slots_gpu, dims=[1])], dim=1)
-        # 调用 NVIDIA cuFFT 做批量 N=8192 IFFT（输出 complex128，零 CPU 拷贝）
         ifft_out = torch.fft.ifft(spectrum, dim=1).contiguous()
         eff_scale = self.scale if scale is None else float(scale)
         return self.ext.ckks_encode_post_ifft(
             ifft_out, self.twist_cos, self.twist_sin, self.primes, eff_scale
         )
 
-    def encode(self, slots: torch.Tensor, scale: Optional[float] = None) -> torch.Tensor:
-        """将 [B, 4096] 实数槽位编码并变换为 NTT 域明文 [B, L, 8192]（保留独立调用接口）。"""
-        m_rns = self._encode_rns(slots, scale=scale)
+    def _encode_rns_coeff(self, values: torch.Tensor, scale: Optional[float] = None) -> torch.Tensor:
+        """系数打包：直接将 [B, 8192] 实数缩放取整投影到系数域 RNS 多项式（免 IFFT）。"""
+        if values.dim() != 2 or values.size(1) != POLY_N:
+            raise ValueError(f"Coeff mode expects shape [B, {POLY_N}], got {tuple(values.shape)}")
+        vals_gpu = values.detach()
+        if vals_gpu.dtype not in (torch.float32, torch.float64):
+            vals_gpu = vals_gpu.float()
+        if vals_gpu.device != self.device:
+            vals_gpu = vals_gpu.to(device=self.device, non_blocking=True)
+        vals_gpu = vals_gpu.contiguous()
+        eff_scale = self.scale if scale is None else float(scale)
+        return self.ext.coeff_encode_rns(vals_gpu, self.primes, eff_scale)
+
+    def encode(self, values: torch.Tensor, scale: Optional[float] = None) -> torch.Tensor:
+        """编码并变换为 NTT 域明文 [B, L, 8192]（自动按 encoding='coeff'|'ckks' 路由）。"""
+        m_rns = (
+            self._encode_rns_coeff(values, scale=scale)
+            if self.encoding == "coeff"
+            else self._encode_rns_ckks(values, scale=scale)
+        )
         return self.forward_ntt_(m_rns)
 
     def encrypt(
         self,
-        slots: torch.Tensor,
+        values: torch.Tensor,
         keys: CKKSKeyPair,
         seed: int = 1,
         scale: Optional[float] = None,
     ) -> CKKSCiphertext:
-        """全 GPU 端到端 CKKS 编码 + RLWE 加密（3-NTT 线性融合版）：
-        利用 NTT 线性性 c0 = T(u)*pk0 + T(m + e0)，在系数域就地把 e0 累加到 m_rns，
-        仅需对 (m+e0, u, e1) 执行 3 次正向 NTT，且省去整块 e0_rns 显存分配。
+        """全 GPU 端到端编码 + RLWE 加密（统一使用 3-NTT 线性融合）：
+        - `encoding="coeff"`：输入 `[B, 8192]`，单趟超级融合核直读 float32/float64 完成
+          `round(S*y) + e0` 与 `(u, e1)` 采样，免 IFFT、免 `m_rns`/`e0_rns` 额外往返，仅 3 次 NTT；
+        - `encoding="ckks"`：输入 `[B, 4096]`，cuFFT IFFT + 就地加 `e0` + 3 次 NTT。
         """
         eff_scale = self.scale if scale is None else float(scale)
-        # 1. 编码到系数域 RNS 多项式 m_rns [B, L, 8192]
-        me0_rns = self._encode_rns(slots, scale=eff_scale)
-        batch_size = int(me0_rns.size(0))
 
-        # 2. 核内 Philox 采样 (u, e0, e1)，并就地把 e0 加到 me0_rns -> (m + e0) mod q_l
-        u_rns, e1_rns = self.ext.rlwe_sample_encrypt_add_e0(
-            me0_rns, self.primes, int(seed)
-        )
+        if self.encoding == "coeff":
+            if values.dim() != 2 or values.size(1) != POLY_N:
+                raise ValueError(f"Coeff mode expects shape [B, {POLY_N}], got {tuple(values.shape)}")
+            vals_gpu = values.detach()
+            if vals_gpu.dtype not in (torch.float32, torch.float64):
+                vals_gpu = vals_gpu.float()
+            if vals_gpu.device != self.device:
+                vals_gpu = vals_gpu.to(device=self.device, non_blocking=True)
+            vals_gpu = vals_gpu.contiguous()
+            batch_size = int(vals_gpu.size(0))
+            me0_rns, u_rns, e1_rns = self.ext.coeff_encode_sample_encrypt_add_e0(
+                vals_gpu, self.primes, eff_scale, int(seed)
+            )
+        else:
+            me0_rns = self._encode_rns_ckks(values, scale=eff_scale)
+            batch_size = int(me0_rns.size(0))
+            u_rns, e1_rns = self.ext.rlwe_sample_encrypt_add_e0(
+                me0_rns, self.primes, int(seed)
+            )
 
-        # 3. 仅做 3 次 64KB Shared-Memory 正向 NTT（原为 4 次）
+        # 3 次 64KB Shared-Memory 正向 NTT（利用 T(m) + T(e0) = T(m + e0)）
         self.forward_ntt_(me0_rns)
         self.forward_ntt_(u_rns)
         self.forward_ntt_(e1_rns)
 
-        # 4. NTT 域融合计算 c0 = u*pk0 + T(m+e0), c1 = u*pk1 + T(e1)
         c0_ntt, c1_ntt = self.ext.rlwe_encrypt_ntt_fused_3ntt(
             me0_rns,
             u_rns,
@@ -273,19 +316,23 @@ class GPUCKKSContext:
             c1_ntt=c1_ntt,
             scale=eff_scale,
             num_bundles=batch_size,
+            slots=self.slots,
+            encoding=self.encoding,
         )
 
     def add(self, ciphertexts: Sequence[CKKSCiphertext]) -> CKKSCiphertext:
-        """多客户端密文同态加法聚合（NTT 域逐通道模加，单核打满 HBM 带宽）。"""
+        """多客户端密文同态加法聚合（NTT 域逐通道模加，coeff / ckks 通用）。"""
         if not ciphertexts:
             raise ValueError("ciphertexts must be non-empty")
+        first = ciphertexts[0]
         if len(ciphertexts) == 1:
-            ct = ciphertexts[0]
             return CKKSCiphertext(
-                c0_ntt=ct.c0_ntt.clone(),
-                c1_ntt=ct.c1_ntt.clone(),
-                scale=ct.scale,
-                num_bundles=ct.num_bundles,
+                c0_ntt=first.c0_ntt.clone(),
+                c1_ntt=first.c1_ntt.clone(),
+                scale=first.scale,
+                num_bundles=first.num_bundles,
+                slots=first.slots,
+                encoding=first.encoding,
             )
         c0_stack = torch.stack([ct.c0_ntt for ct in ciphertexts], dim=0).contiguous()
         c1_stack = torch.stack([ct.c1_ntt for ct in ciphertexts], dim=0).contiguous()
@@ -293,8 +340,10 @@ class GPUCKKSContext:
         return CKKSCiphertext(
             c0_ntt=c0_out,
             c1_ntt=c1_out,
-            scale=ciphertexts[0].scale,
-            num_bundles=ciphertexts[0].num_bundles,
+            scale=first.scale,
+            num_bundles=first.num_bundles,
+            slots=first.slots,
+            encoding=first.encoding,
         )
 
     def decrypt(
@@ -303,11 +352,26 @@ class GPUCKKSContext:
         keys: CKKSKeyPair,
         out_dtype: torch.dtype = torch.float32,
     ) -> torch.Tensor:
-        """全 GPU RLWE 解密 + INTT + 2-素数 Garner CRT + cuFFT 解码，返回 [B, 4096] 实数槽位。"""
+        """全 GPU RLWE 解密 + INTT + 2-素数 Garner CRT：
+        - `encoding="coeff"`：免 FFT 直接返回 `[B, 8192]` 实数；
+        - `encoding="ckks"`：执行正向扭转 + cuFFT FFT 返回 `[B, 4096]` 实数槽位。
+        """
         m_ntt = self.ext.rlwe_decrypt_ntt(
             ct.c0_ntt, ct.c1_ntt, keys.sk_ntt, self.primes, self.barrett_mu
         )
         m_rns = self.inverse_ntt_(m_ntt)
+        enc = ct.encoding or self.encoding
+        if enc == "coeff":
+            vals_f64 = self.ext.coeff_crt2_decode(
+                m_rns,
+                _u64_to_i64(self.q0),
+                _u64_to_i64(self.q1),
+                _u64_to_i64(self.mu_py[1]),
+                _u64_to_i64(self.q0_inv_mod_q1),
+                1.0 / ct.scale,
+            )
+            return vals_f64.to(dtype=out_dtype)
+
         fft_in = self.ext.ckks_crt2_pre_fft_twist(
             m_rns,
             self.twist_cos,

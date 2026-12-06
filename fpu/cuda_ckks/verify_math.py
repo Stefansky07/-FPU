@@ -323,10 +323,59 @@ def main():
 
     max_abs_err = max(abs(decoded[k] - expected_sum[k]) for k in range(SLOTS))
     l2_err = math.sqrt(sum((decoded[k] - expected_sum[k]) ** 2 for k in range(SLOTS)))
-    print(f"[PASS] 3. Full 4-client RLWE-CKKS Encrypt -> Add -> Decrypt -> Decode:")
+    print(f"[PASS] 3. Full 4-client CKKS-Slot (4096/ct) Encrypt -> Add -> Decrypt -> Decode:")
     print(f"          max_abs_err = {max_abs_err:.3e}, l2_err = {l2_err:.3e} (scale=2^40)")
-    assert max_abs_err < 1e-6, f"Decryption error too high: {max_abs_err}"
-    print("ALL GPU-CKKS MATHEMATICAL VERIFICATIONS PASSED!")
+    assert max_abs_err < 1e-6, f"CKKS-Slot decryption error too high: {max_abs_err}"
+
+    # 4. Coefficient Packing (8192 reals/ct, super-fused 3-NTT, zero FFT/IFFT)
+    coeff_clients = [[rng.uniform(-2.0, 2.0) for _ in range(POLY_N)] for _ in range(num_clients)]
+    expected_coeff_sum = [sum(coeff_clients[c][n] for c in range(num_clients)) for n in range(POLY_N)]
+    c_agg0 = [[0] * POLY_N for _ in range(2)]
+    c_agg1 = [[0] * POLY_N for _ in range(2)]
+
+    for c_idx in range(num_clients):
+        vals = coeff_clients[c_idx]
+        seed_enc = 2000 + c_idx
+        key_enc = (seed_enc & MASK32, (seed_enc >> 32) & MASK32)
+        me0_rns = [[0] * POLY_N for _ in range(2)]
+        u_rns = [[0] * POLY_N for _ in range(2)]
+        e1_rns = [[0] * POLY_N for _ in range(2)]
+        for n in range(POLY_N):
+            m_int = int(round(vals[n] * scale))
+            r0 = philox4x32_10((n, 0, 0x33333333, 0), key_enc)
+            r1 = philox4x32_10((n, 0, 0x44444444, 0), key_enc)
+            uv = sample_ternary(r0[0])
+            e0v = sample_cbd21(r0[1], r0[2])
+            e1v = sample_cbd21(r1[0], r1[1])
+            for l, q in enumerate(PRIMES):
+                me0_rns[l][n] = ((m_int % q) + (e0v % q)) % q
+                u_rns[l][n] = uv % q
+                e1_rns[l][n] = e1v % q
+
+        me0_ntt = [gpu_forward_ntt_sim(me0_rns[l], PRIMES[l], psi_br[l], psi_shoup[l]) for l in range(2)]
+        u_ntt = [gpu_forward_ntt_sim(u_rns[l], PRIMES[l], psi_br[l], psi_shoup[l]) for l in range(2)]
+        e1_ntt = [gpu_forward_ntt_sim(e1_rns[l], PRIMES[l], psi_br[l], psi_shoup[l]) for l in range(2)]
+        for l, q in enumerate(PRIMES):
+            mu = MUS[l]
+            for n in range(POLY_N):
+                c0 = (mul_mod_barrett_60(u_ntt[l][n], pk0_ntt[l][n], q, mu) + me0_ntt[l][n]) % q
+                c1 = (mul_mod_barrett_60(u_ntt[l][n], pk1_ntt[l][n], q, mu) + e1_ntt[l][n]) % q
+                c_agg0[l][n] = (c_agg0[l][n] + c0) % q
+                c_agg1[l][n] = (c_agg1[l][n] + c1) % q
+
+    c_dec_ntt = [
+        [(c_agg0[l][n] + mul_mod_barrett_60(c_agg1[l][n], sk_ntt[l][n], PRIMES[l], MUS[l])) % PRIMES[l] for n in range(POLY_N)]
+        for l in range(2)
+    ]
+    c_dec_rns = [gpu_inverse_ntt_sim(c_dec_ntt[l], PRIMES[l], inv_psi_br[l], inv_psi_shoup[l]) for l in range(2)]
+    coeff_decoded = [crt2_to_double(c_dec_rns[0][n], c_dec_rns[1][n]) * inv_scale for n in range(POLY_N)]
+
+    coeff_max_err = max(abs(coeff_decoded[n] - expected_coeff_sum[n]) for n in range(POLY_N))
+    coeff_l2_err = math.sqrt(sum((coeff_decoded[n] - expected_coeff_sum[n]) ** 2 for n in range(POLY_N)))
+    print(f"[PASS] 4. Full 4-client Coeff-Packed (8192/ct, 0 FFT) Encrypt -> Add -> Decrypt:")
+    print(f"          max_abs_err = {coeff_max_err:.3e}, l2_err = {coeff_l2_err:.3e} (scale=2^40)")
+    assert coeff_max_err < 1e-8, f"Coeff-Packed decryption error too high: {coeff_max_err}"
+    print("ALL GPU-CKKS & COEFF-PACKING MATHEMATICAL VERIFICATIONS PASSED!")
 
 
 if __name__ == "__main__":

@@ -219,6 +219,110 @@ torch::Tensor ckks_crt2_pre_fft_twist(
 }
 
 // ============================================================================
+// 2b. 系数打包（Coefficient Packing）编解码与超级融合加密绑定
+// ============================================================================
+
+torch::Tensor coeff_encode_rns(
+    torch::Tensor vals,    // [B, N] float32 or float64
+    torch::Tensor primes,  // [L] int64
+    double scale
+) {
+    TORCH_CHECK(vals.is_cuda() && vals.is_contiguous(), "vals must be contiguous CUDA");
+    TORCH_CHECK(vals.dim() == 2 && vals.size(1) == POLY_N, "vals must have shape [B, 8192]");
+    check_cuda_i64(primes, "primes");
+
+    const int B = static_cast<int>(vals.size(0));
+    const int L = static_cast<int>(primes.size(0));
+    auto m_rns = torch::empty({B, L, POLY_N}, primes.options());
+    if (B == 0) return m_rns;
+
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+    const size_t total = static_cast<size_t>(B) * POLY_N;
+    AT_DISPATCH_FLOATING_TYPES(vals.scalar_type(), "coeff_encode_rns", [&]() {
+        coeff_encode_rns_kernel<scalar_t><<<div_ceil(total, LINEAR_THREADS), LINEAR_THREADS, 0, stream>>>(
+            vals.data_ptr<scalar_t>(),
+            u64_ptr(m_rns),
+            u64_cptr(primes),
+            B,
+            L,
+            scale
+        );
+    });
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    return m_rns;
+}
+
+std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> coeff_encode_sample_encrypt_add_e0(
+    torch::Tensor vals,    // [B, N] float32 or float64
+    torch::Tensor primes,  // [L] int64
+    double scale,
+    int64_t seed
+) {
+    TORCH_CHECK(vals.is_cuda() && vals.is_contiguous(), "vals must be contiguous CUDA");
+    TORCH_CHECK(vals.dim() == 2 && vals.size(1) == POLY_N, "vals must have shape [B, 8192]");
+    check_cuda_i64(primes, "primes");
+
+    const int B = static_cast<int>(vals.size(0));
+    const int L = static_cast<int>(primes.size(0));
+    auto me0_rns = torch::empty({B, L, POLY_N}, primes.options());
+    auto u_rns   = torch::empty({B, L, POLY_N}, primes.options());
+    auto e1_rns  = torch::empty({B, L, POLY_N}, primes.options());
+    if (B == 0) return std::make_tuple(me0_rns, u_rns, e1_rns);
+
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+    const size_t total = static_cast<size_t>(B) * POLY_N;
+    AT_DISPATCH_FLOATING_TYPES(vals.scalar_type(), "coeff_encode_sample_encrypt_add_e0", [&]() {
+        coeff_encode_sample_encrypt_add_e0_kernel<scalar_t><<<div_ceil(total, LINEAR_THREADS), LINEAR_THREADS, 0, stream>>>(
+            vals.data_ptr<scalar_t>(),
+            u64_ptr(me0_rns),
+            u64_ptr(u_rns),
+            u64_ptr(e1_rns),
+            u64_cptr(primes),
+            B,
+            L,
+            scale,
+            static_cast<uint64_t>(seed)
+        );
+    });
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    return std::make_tuple(me0_rns, u_rns, e1_rns);
+}
+
+torch::Tensor coeff_crt2_decode(
+    torch::Tensor m_rns,   // [B, 2, N] int64
+    int64_t q0,
+    int64_t q1,
+    int64_t mu1,
+    int64_t q0_inv_mod_q1,
+    double inv_scale
+) {
+    check_cuda_i64(m_rns, "m_rns");
+    TORCH_CHECK(m_rns.dim() == 3 && m_rns.size(1) == 2 && m_rns.size(2) == POLY_N, "m_rns must be [B, 2, 8192]");
+
+    const int B = static_cast<int>(m_rns.size(0));
+    auto out_vals = torch::empty(
+        {B, POLY_N},
+        torch::TensorOptions().device(m_rns.device()).dtype(torch::kFloat64)
+    );
+    if (B == 0) return out_vals;
+
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+    const size_t total = static_cast<size_t>(B) * POLY_N;
+    coeff_crt2_decode_kernel<<<div_ceil(total, LINEAR_THREADS), LINEAR_THREADS, 0, stream>>>(
+        u64_cptr(m_rns),
+        out_vals.data_ptr<double>(),
+        static_cast<uint64_t>(q0),
+        static_cast<uint64_t>(q1),
+        static_cast<uint64_t>(mu1),
+        static_cast<uint64_t>(q0_inv_mod_q1),
+        B,
+        inv_scale
+    );
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    return out_vals;
+}
+
+// ============================================================================
 // 3. RLWE KeyGen / Encrypt / Add / Decrypt
 // ============================================================================
 
@@ -492,6 +596,9 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("inverse_ntt_inplace", &gpu_ckks::inverse_ntt_inplace, "64KB Shared-Memory Inverse Gentleman-Sande NTT (N=8192)");
     m.def("ckks_encode_post_ifft", &gpu_ckks::ckks_encode_post_ifft, "Post-IFFT inverse twist + scale + RNS projection");
     m.def("ckks_crt2_pre_fft_twist", &gpu_ckks::ckks_crt2_pre_fft_twist, "2-prime Garner CRT + inv_scale + pre-FFT twist");
+    m.def("coeff_encode_rns", &gpu_ckks::coeff_encode_rns, "Coefficient Packing: direct [B, 8192] float -> RNS encode (zero IFFT)");
+    m.def("coeff_encode_sample_encrypt_add_e0", &gpu_ckks::coeff_encode_sample_encrypt_add_e0, "Coefficient Packing super-fused 1-pass: encode + Philox(u,e0,e1) + m+e0");
+    m.def("coeff_crt2_decode", &gpu_ckks::coeff_crt2_decode, "Coefficient Packing: 2-prime Garner CRT decode -> [B, 8192] float64 (zero FFT)");
     m.def("rlwe_sample_keygen", &gpu_ckks::rlwe_sample_keygen, "In-kernel Philox RLWE KeyGen polynomial sampling");
     m.def("rlwe_keygen_pk_ntt", &gpu_ckks::rlwe_keygen_pk_ntt, "Assemble RLWE public key (pk0, pk1) in NTT domain");
     m.def("rlwe_sample_encrypt_add_e0", &gpu_ckks::rlwe_sample_encrypt_add_e0, "3-NTT optimized: sample (u, e0, e1) and add e0 into m_rns in-place");

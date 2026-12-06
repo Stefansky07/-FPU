@@ -102,6 +102,117 @@ __global__ void ckks_encode_post_ifft_rns_kernel(
 }
 
 // ============================================================================
+// 1b. 系数打包核（Coefficient Packing，专用于加法聚合 FedAvg）
+//     —— 每密文直接承载 N = 8192 个实数，彻底省去编码 IFFT 与解码 FFT！
+// ============================================================================
+
+/**
+ * 【系数打包 - 单独编码核】直接将 [B, 8192] 实数缩放取整并投影到 RNS 素数通道：
+ *   m_rns[b, l, n] = round(scale * vals[b, n]) mod q_l
+ * 支持 float32 / float64 模板直读（零额外 float64 拷贝），无 IFFT、无 complex128 缓冲。
+ */
+template <typename scalar_t>
+__global__ void coeff_encode_rns_kernel(
+    const scalar_t* __restrict__ vals,      // [B, N] float32 or float64
+    uint64_t* __restrict__ m_rns,           // [B, L, N] uint64
+    const uint64_t* __restrict__ primes,    // [L]
+    int batch_size,
+    int num_primes,
+    double scale
+) {
+    const size_t total = static_cast<size_t>(batch_size) * POLY_N;
+    const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+
+    const int b = static_cast<int>(idx / POLY_N);
+    const int n = static_cast<int>(idx % POLY_N);
+
+    const double scaled = static_cast<double>(vals[idx]) * scale;
+    const double abs_val = fabs(scaled);
+    const bool neg = (scaled < 0.0);
+
+    if (abs_val < 4.611686018427388e18) {
+        const int64_t m_int = llrint(scaled);
+        for (int l = 0; l < num_primes; ++l) {
+            const uint64_t q = primes[l];
+            const size_t out_idx = (static_cast<size_t>(b) * num_primes + l) * POLY_N + n;
+            m_rns[out_idx] = signed_to_mod(m_int, q);
+        }
+    } else {
+        const unsigned __int128 mag = static_cast<unsigned __int128>(rint(abs_val));
+        for (int l = 0; l < num_primes; ++l) {
+            const uint64_t q = primes[l];
+            uint64_t r = static_cast<uint64_t>(mag % q);
+            if (neg && r != 0ULL) r = q - r;
+            const size_t out_idx = (static_cast<size_t>(b) * num_primes + l) * POLY_N + n;
+            m_rns[out_idx] = r;
+        }
+    }
+}
+
+/**
+ * 【系数打包 + 3-NTT 超级融合核】单趟读取 [B, 8192] 浮点更新并一步完成：
+ *   1. 寄存器内转 FP64、乘共同定点尺度 scale、取整并模 q_l 得到明文系数 m；
+ *   2. 核内 Philox-4x32-10 无状态采样三元 u 与 CBD(21) 误差 e0, e1；
+ *   3. 寄存器内直接计算 (m + e0) mod q_l，单趟写出 me0_rns / u_rns / e1_rns！
+ *
+ * 相比旧版 CKKS 槽位 4-NTT 加密：
+ *   - 密文数与显存/通信量减半（8192 vs 4096 实数/密文）；
+ *   - 彻底省去 cuFFT IFFT、m_rns 中间写回、e0_rns 显存分配与 1 次正向 NTT！
+ */
+template <typename scalar_t>
+__global__ void coeff_encode_sample_encrypt_add_e0_kernel(
+    const scalar_t* __restrict__ vals,      // [B, N] float32 or float64
+    uint64_t* __restrict__ me0_rns,         // [B, L, N] = (m + e0) mod q_l
+    uint64_t* __restrict__ u_rns,           // [B, L, N] = u mod q_l
+    uint64_t* __restrict__ e1_rns,          // [B, L, N] = e1 mod q_l
+    const uint64_t* __restrict__ primes,    // [L]
+    int batch_size,
+    int num_primes,
+    double scale,
+    uint64_t seed
+) {
+    const size_t total = static_cast<size_t>(batch_size) * POLY_N;
+    const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+
+    const int b = static_cast<int>(idx / POLY_N);
+    const int n = static_cast<int>(idx % POLY_N);
+
+    const double scaled = static_cast<double>(vals[idx]) * scale;
+    const double abs_val = fabs(scaled);
+    const bool neg = (scaled < 0.0);
+    const bool fits_i64 = (abs_val < 4.611686018427388e18);
+    const int64_t m_i64 = fits_i64 ? llrint(scaled) : 0LL;
+    const unsigned __int128 m_u128 = fits_i64 ? 0 : static_cast<unsigned __int128>(rint(abs_val));
+
+    // 核内 Philox 采样 (u, e0, e1)
+    const uint2 key = make_uint2(static_cast<uint32_t>(seed), static_cast<uint32_t>(seed >> 32));
+    const uint4 r0 = philox4x32_10(make_uint4(static_cast<uint32_t>(n), static_cast<uint32_t>(b), 0x33333333U, 0U), key);
+    const uint4 r1 = philox4x32_10(make_uint4(static_cast<uint32_t>(n), static_cast<uint32_t>(b), 0x44444444U, 0U), key);
+
+    const int32_t u_val  = sample_ternary(r0.x);
+    const int32_t e0_val = sample_cbd21(r0.y, r0.z);
+    const int32_t e1_val = sample_cbd21(r1.x, r1.y);
+
+    for (int l = 0; l < num_primes; ++l) {
+        const uint64_t q = primes[l];
+        uint64_t m_mod;
+        if (fits_i64) {
+            m_mod = signed_to_mod(m_i64, q);
+        } else {
+            m_mod = static_cast<uint64_t>(m_u128 % q);
+            if (neg && m_mod != 0ULL) m_mod = q - m_mod;
+        }
+        const uint64_t e0_mod = signed_to_mod(e0_val, q);
+        const size_t out_idx = (static_cast<size_t>(b) * num_primes + l) * POLY_N + n;
+        me0_rns[out_idx] = add_mod(m_mod, e0_mod, q);
+        u_rns[out_idx]   = signed_to_mod(u_val, q);
+        e1_rns[out_idx]  = signed_to_mod(e1_val, q);
+    }
+}
+
+// ============================================================================
 // 2. RLWE 密钥生成核（KeyGen）：核内 Philox 采样 sk / e / a + NTT 域构造公钥 pk
 // ============================================================================
 
@@ -487,6 +598,54 @@ __global__ void ckks_crt2_pre_fft_twist_kernel(
     // Step 5: 除以 scale 并乘以正向扭转因子 e^{-i*pi*n/N} = cos - i*sin（与 cuFFT fft 的 -i 对齐）
     const double scaled = coeff_d * inv_scale;
     fft_in[idx] = make_double2(scaled * twist_cos[n], -scaled * twist_sin[n]);
+}
+
+/**
+ * 【系数打包 - 免 FFT 解码核】2-素数 Garner CRT 居中重构 + 除以 scale，直接输出 [B, 8192] 实数！
+ * 彻底省去正向扭转因子乘法、complex128 中间缓冲与 cuFFT FFT，且消除 FFT 浮点舍入放大。
+ */
+__global__ void coeff_crt2_decode_kernel(
+    const uint64_t* __restrict__ m_rns,     // [B, 2, N]
+    double* __restrict__ out_vals,          // [B, N] float64
+    uint64_t q0,
+    uint64_t q1,
+    uint64_t mu1,
+    uint64_t q0_inv_mod_q1,
+    int batch_size,
+    double inv_scale
+) {
+    const size_t total = static_cast<size_t>(batch_size) * POLY_N;
+    const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+
+    const int b = static_cast<int>(idx / POLY_N);
+    const int n = static_cast<int>(idx % POLY_N);
+
+    const size_t base = static_cast<size_t>(b) * 2 * POLY_N + n;
+    const uint64_t r0 = m_rns[base];
+    const uint64_t r1 = m_rns[base + POLY_N];
+
+    const uint64_t r0_mod_q1 = (r0 >= q1) ? (r0 - q1) : r0;
+    const uint64_t diff = sub_mod(r1, r0_mod_q1, q1);
+    const uint64_t k = mul_mod_barrett_60(diff, q0_inv_mod_q1, q1, mu1);
+
+    const unsigned __int128 Q = static_cast<unsigned __int128>(q0) * q1;
+    const unsigned __int128 half_Q = Q >> 1;
+    const unsigned __int128 x_u128 = static_cast<unsigned __int128>(r0) + static_cast<unsigned __int128>(k) * q0;
+
+    double coeff_d;
+    if (x_u128 > half_Q) {
+        const unsigned __int128 mag = Q - x_u128;
+        const double hi = static_cast<double>(static_cast<uint64_t>(mag >> 64)) * 18446744073709551616.0;
+        const double lo = static_cast<double>(static_cast<uint64_t>(mag));
+        coeff_d = -(hi + lo);
+    } else {
+        const double hi = static_cast<double>(static_cast<uint64_t>(x_u128 >> 64)) * 18446744073709551616.0;
+        const double lo = static_cast<double>(static_cast<uint64_t>(x_u128));
+        coeff_d = hi + lo;
+    }
+
+    out_vals[idx] = coeff_d * inv_scale;
 }
 
 }  // namespace gpu_ckks

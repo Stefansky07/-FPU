@@ -25,6 +25,7 @@ try:
         fused_private_update_triton,
         fused_private_update_triton_v2,
         fused_private_update_triton_v2_stream_to_cpu,
+        sub_cast_and_partial_l2,
         unpack_int4_slots,
     )
     _HAS_TRITON = True
@@ -34,6 +35,7 @@ except ImportError:
     fused_private_update_triton = None
     fused_private_update_triton_v2 = None
     fused_private_update_triton_v2_stream_to_cpu = None
+    sub_cast_and_partial_l2 = None
     unpack_int4_slots = None
     _HAS_TRITON = False
 
@@ -47,6 +49,7 @@ __all__ = [
     "fused_private_update_triton",
     "fused_private_update_triton_v2",
     "fused_private_update_triton_v2_stream_to_cpu",
+    "sub_cast_and_partial_l2",
     "unpack_int4_slots",
     "_HAS_TRITON",
 ]
