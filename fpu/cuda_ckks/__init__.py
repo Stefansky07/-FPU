@@ -213,8 +213,8 @@ class GPUCKKSContext:
         )
         return CKKSKeyPair(sk_ntt=sk_ntt, pk0_ntt=pk0_ntt, pk1_ntt=pk1_ntt)
 
-    def encode(self, slots: torch.Tensor, scale: Optional[float] = None) -> torch.Tensor:
-        """将 [B, 4096] 实数槽位（可直接来自 FPU GPU 输出）编码并变换为 NTT 域明文 [B, L, 8192]。"""
+    def _encode_rns(self, slots: torch.Tensor, scale: Optional[float] = None) -> torch.Tensor:
+        """将 [B, 4096] 实数槽位编码为系数域 RNS 整数多项式 m_rns [B, L, 8192]（尚未做 NTT）。"""
         if slots.dim() != 2 or slots.size(1) != SLOTS:
             raise ValueError(f"Expected slots tensor of shape [B, {SLOTS}], got {tuple(slots.shape)}")
         slots_gpu = slots.to(device=self.device, dtype=torch.float64, non_blocking=True)
@@ -223,9 +223,13 @@ class GPUCKKSContext:
         # 调用 NVIDIA cuFFT 做批量 N=8192 IFFT（输出 complex128，零 CPU 拷贝）
         ifft_out = torch.fft.ifft(spectrum, dim=1).contiguous()
         eff_scale = self.scale if scale is None else float(scale)
-        m_rns = self.ext.ckks_encode_post_ifft(
+        return self.ext.ckks_encode_post_ifft(
             ifft_out, self.twist_cos, self.twist_sin, self.primes, eff_scale
         )
+
+    def encode(self, slots: torch.Tensor, scale: Optional[float] = None) -> torch.Tensor:
+        """将 [B, 4096] 实数槽位编码并变换为 NTT 域明文 [B, L, 8192]（保留独立调用接口）。"""
+        m_rns = self._encode_rns(slots, scale=scale)
         return self.forward_ntt_(m_rns)
 
     def encrypt(
@@ -235,22 +239,29 @@ class GPUCKKSContext:
         seed: int = 1,
         scale: Optional[float] = None,
     ) -> CKKSCiphertext:
-        """全 GPU 端到端 CKKS 编码 + RLWE 加密：[B, 4096] -> CKKSCiphertext([B, L, 8192])。"""
+        """全 GPU 端到端 CKKS 编码 + RLWE 加密（3-NTT 线性融合版）：
+        利用 NTT 线性性 c0 = T(u)*pk0 + T(m + e0)，在系数域就地把 e0 累加到 m_rns，
+        仅需对 (m+e0, u, e1) 执行 3 次正向 NTT，且省去整块 e0_rns 显存分配。
+        """
         eff_scale = self.scale if scale is None else float(scale)
-        m_ntt = self.encode(slots, scale=eff_scale)
-        batch_size = int(m_ntt.size(0))
+        # 1. 编码到系数域 RNS 多项式 m_rns [B, L, 8192]
+        me0_rns = self._encode_rns(slots, scale=eff_scale)
+        batch_size = int(me0_rns.size(0))
 
-        u_rns, e0_rns, e1_rns = self.ext.rlwe_sample_encrypt_noise(
-            batch_size, self.primes, int(seed)
+        # 2. 核内 Philox 采样 (u, e0, e1)，并就地把 e0 加到 me0_rns -> (m + e0) mod q_l
+        u_rns, e1_rns = self.ext.rlwe_sample_encrypt_add_e0(
+            me0_rns, self.primes, int(seed)
         )
+
+        # 3. 仅做 3 次 64KB Shared-Memory 正向 NTT（原为 4 次）
+        self.forward_ntt_(me0_rns)
         self.forward_ntt_(u_rns)
-        self.forward_ntt_(e0_rns)
         self.forward_ntt_(e1_rns)
 
-        c0_ntt, c1_ntt = self.ext.rlwe_encrypt_ntt_fused(
-            m_ntt,
+        # 4. NTT 域融合计算 c0 = u*pk0 + T(m+e0), c1 = u*pk1 + T(e1)
+        c0_ntt, c1_ntt = self.ext.rlwe_encrypt_ntt_fused_3ntt(
+            me0_rns,
             u_rns,
-            e0_rns,
             e1_rns,
             keys.pk0_ntt,
             keys.pk1_ntt,

@@ -278,6 +278,76 @@ std::tuple<torch::Tensor, torch::Tensor> rlwe_keygen_pk_ntt(
     return std::make_tuple(pk0, pk1);
 }
 
+std::tuple<torch::Tensor, torch::Tensor> rlwe_sample_encrypt_add_e0(
+    torch::Tensor m_rns_inout,  // [B, L, N] 就地加 e0 -> (m + e0) mod q_l
+    torch::Tensor primes,       // [L]
+    int64_t seed
+) {
+    check_cuda_i64(m_rns_inout, "m_rns_inout");
+    check_cuda_i64(primes, "primes");
+    TORCH_CHECK(m_rns_inout.dim() == 3 && m_rns_inout.size(2) == POLY_N, "m_rns_inout must be [B, L, 8192]");
+
+    const int B = static_cast<int>(m_rns_inout.size(0));
+    const int L = static_cast<int>(m_rns_inout.size(1));
+    auto u_rns  = torch::empty({B, L, POLY_N}, primes.options());
+    auto e1_rns = torch::empty({B, L, POLY_N}, primes.options());
+    if (B == 0) return std::make_tuple(u_rns, e1_rns);
+
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+    const size_t total = static_cast<size_t>(B) * POLY_N;
+    rlwe_sample_encrypt_add_e0_kernel<<<div_ceil(total, LINEAR_THREADS), LINEAR_THREADS, 0, stream>>>(
+        u64_ptr(m_rns_inout),
+        u64_ptr(u_rns),
+        u64_ptr(e1_rns),
+        u64_cptr(primes),
+        B,
+        L,
+        static_cast<uint64_t>(seed)
+    );
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    return std::make_tuple(u_rns, e1_rns);
+}
+
+std::tuple<torch::Tensor, torch::Tensor> rlwe_encrypt_ntt_fused_3ntt(
+    torch::Tensor me0_ntt,
+    torch::Tensor u_ntt,
+    torch::Tensor e1_ntt,
+    torch::Tensor pk0_ntt,
+    torch::Tensor pk1_ntt,
+    torch::Tensor primes,
+    torch::Tensor barrett_mu
+) {
+    check_cuda_i64(me0_ntt, "me0_ntt");
+    check_cuda_i64(u_ntt, "u_ntt");
+    check_cuda_i64(e1_ntt, "e1_ntt");
+    check_cuda_i64(pk0_ntt, "pk0_ntt");
+    check_cuda_i64(pk1_ntt, "pk1_ntt");
+
+    const int B = static_cast<int>(me0_ntt.size(0));
+    const int L = static_cast<int>(me0_ntt.size(1));
+    auto c0 = torch::empty_like(me0_ntt);
+    auto c1 = torch::empty_like(me0_ntt);
+    if (B == 0) return std::make_tuple(c0, c1);
+
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+    const size_t total = static_cast<size_t>(B) * L * POLY_N;
+    rlwe_encrypt_ntt_fused_3ntt_kernel<<<div_ceil(total, LINEAR_THREADS), LINEAR_THREADS, 0, stream>>>(
+        u64_cptr(me0_ntt),
+        u64_cptr(u_ntt),
+        u64_cptr(e1_ntt),
+        u64_cptr(pk0_ntt),
+        u64_cptr(pk1_ntt),
+        u64_ptr(c0),
+        u64_ptr(c1),
+        u64_cptr(primes),
+        u64_cptr(barrett_mu),
+        B,
+        L
+    );
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    return std::make_tuple(c0, c1);
+}
+
 std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> rlwe_sample_encrypt_noise(
     int64_t batch_size,
     torch::Tensor primes,
@@ -424,8 +494,10 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("ckks_crt2_pre_fft_twist", &gpu_ckks::ckks_crt2_pre_fft_twist, "2-prime Garner CRT + inv_scale + pre-FFT twist");
     m.def("rlwe_sample_keygen", &gpu_ckks::rlwe_sample_keygen, "In-kernel Philox RLWE KeyGen polynomial sampling");
     m.def("rlwe_keygen_pk_ntt", &gpu_ckks::rlwe_keygen_pk_ntt, "Assemble RLWE public key (pk0, pk1) in NTT domain");
-    m.def("rlwe_sample_encrypt_noise", &gpu_ckks::rlwe_sample_encrypt_noise, "In-kernel Philox RLWE encryption noise (u, e0, e1) sampling");
-    m.def("rlwe_encrypt_ntt_fused", &gpu_ckks::rlwe_encrypt_ntt_fused, "Fused NTT-domain RLWE encryption (c0, c1)");
+    m.def("rlwe_sample_encrypt_add_e0", &gpu_ckks::rlwe_sample_encrypt_add_e0, "3-NTT optimized: sample (u, e0, e1) and add e0 into m_rns in-place");
+    m.def("rlwe_encrypt_ntt_fused_3ntt", &gpu_ckks::rlwe_encrypt_ntt_fused_3ntt, "3-NTT optimized fused RLWE encrypt using T(m+e0), T(u), T(e1)");
+    m.def("rlwe_sample_encrypt_noise", &gpu_ckks::rlwe_sample_encrypt_noise, "In-kernel Philox RLWE encryption noise (u, e0, e1) sampling (4-NTT ref)");
+    m.def("rlwe_encrypt_ntt_fused", &gpu_ckks::rlwe_encrypt_ntt_fused, "Fused NTT-domain RLWE encryption (4-NTT ref)");
     m.def("rlwe_add_ciphertexts", &gpu_ckks::rlwe_add_ciphertexts, "Vectorized K-client homomorphic ciphertext addition");
     m.def("rlwe_decrypt_ntt", &gpu_ckks::rlwe_decrypt_ntt, "NTT-domain RLWE decryption c0 + c1*sk mod q");
 }

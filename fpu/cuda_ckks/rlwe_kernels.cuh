@@ -182,11 +182,98 @@ __global__ void rlwe_keygen_pk_ntt_kernel(
 // ============================================================================
 
 /**
- * 为整批 B 个密文并行采样加密随机多项式：
- *   u[b]  ~ Ternary{-1, 0, +1}
- *   e0[b] ~ CBD(21)
- *   e1[b] ~ CBD(21)
- * 同样保证每个密文的同一套小整数 (u, e0, e1) 一致投影到所有 RNS 通道 l = 0..L-1。
+ * 【3-NTT 线性优化版】核内批量采样 (u, e0, e1)，并直接把 e0 就地累加到明文 m_rns 上：
+ *   m_plus_e0[b, l, n] = (m_rns[b, l, n] + e0[b]) mod q_l
+ *   u_rns[b, l, n]     = u[b]  mod q_l
+ *   e1_rns[b, l, n]    = e1[b] mod q_l
+ *
+ * 数学依据（NTT 线性性，记 T = ForwardNTT）：
+ *   c0 = T(u)*pk0 + T(e0) + T(m) = T(u)*pk0 + T(m + e0)   (mod q_l)
+ *
+ * 收益：
+ *   1. 每批加密的正向 NTT 次数从 4 次（m, u, e0, e1）直接减为 3 次（m+e0, u, e1），省去 25% NTT 算力；
+ *   2. 彻底省去整块 e0_rns [B, L, N] 的 HBM 显存分配与读写带宽；
+ *   3. 模整数算术下与 4-NTT 版本逐比特完全一致（bit-for-bit identical）。
+ */
+__global__ void rlwe_sample_encrypt_add_e0_kernel(
+    uint64_t* __restrict__ m_rns_inout,   // [B, L, N] 输入 m_rns，就地更新为 (m + e0) mod q_l
+    uint64_t* __restrict__ u_rns,         // [B, L, N]
+    uint64_t* __restrict__ e1_rns,        // [B, L, N]
+    const uint64_t* __restrict__ primes,  // [L]
+    int batch_size,
+    int num_primes,
+    uint64_t seed
+) {
+    const size_t total = static_cast<size_t>(batch_size) * POLY_N;
+    const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+
+    const int b = static_cast<int>(idx / POLY_N);
+    const int n = static_cast<int>(idx % POLY_N);
+
+    const uint2 key = make_uint2(static_cast<uint32_t>(seed), static_cast<uint32_t>(seed >> 32));
+    // 与 rlwe_sample_encrypt_noise_kernel 使用完全一致的 Philox 计数器，确保同 seed 下逐比特等价
+    const uint4 r0 = philox4x32_10(make_uint4(static_cast<uint32_t>(n), static_cast<uint32_t>(b), 0x33333333U, 0U), key);
+    const uint4 r1 = philox4x32_10(make_uint4(static_cast<uint32_t>(n), static_cast<uint32_t>(b), 0x44444444U, 0U), key);
+
+    const int32_t u_val  = sample_ternary(r0.x);
+    const int32_t e0_val = sample_cbd21(r0.y, r0.z);
+    const int32_t e1_val = sample_cbd21(r1.x, r1.y);
+
+    for (int l = 0; l < num_primes; ++l) {
+        const uint64_t q = primes[l];
+        const size_t out_idx = (static_cast<size_t>(b) * num_primes + l) * POLY_N + n;
+        const uint64_t e0_mod = signed_to_mod(e0_val, q);
+        m_rns_inout[out_idx] = add_mod(m_rns_inout[out_idx], e0_mod, q);
+        u_rns[out_idx]       = signed_to_mod(u_val, q);
+        e1_rns[out_idx]      = signed_to_mod(e1_val, q);
+    }
+}
+
+/**
+ * 【3-NTT 融合加密核】在 NTT 域直接计算密文 (c0, c1)：
+ *   c0 = (u_ntt * pk0_ntt + me0_ntt) mod q_l   （其中 me0_ntt = T(m + e0)）
+ *   c1 = (u_ntt * pk1_ntt + e1_ntt)  mod q_l
+ * 相比 4-NTT 版同时省去一次 e0_ntt 显存读与一次模加指令。
+ */
+__global__ void rlwe_encrypt_ntt_fused_3ntt_kernel(
+    const uint64_t* __restrict__ me0_ntt,     // [B, L, N] = NTT(m + e0)
+    const uint64_t* __restrict__ u_ntt,       // [B, L, N] = NTT(u)
+    const uint64_t* __restrict__ e1_ntt,      // [B, L, N] = NTT(e1)
+    const uint64_t* __restrict__ pk0_ntt,     // [L, N]
+    const uint64_t* __restrict__ pk1_ntt,     // [L, N]
+    uint64_t* __restrict__ c0_ntt,            // [B, L, N]
+    uint64_t* __restrict__ c1_ntt,            // [B, L, N]
+    const uint64_t* __restrict__ primes,      // [L]
+    const uint64_t* __restrict__ barrett_mu,  // [L]
+    int batch_size,
+    int num_primes
+) {
+    const size_t total = static_cast<size_t>(batch_size) * num_primes * POLY_N;
+    const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+
+    const size_t ln_size = static_cast<size_t>(num_primes) * POLY_N;
+    const size_t pk_idx = idx % ln_size;
+    const int l = static_cast<int>(pk_idx / POLY_N);
+
+    const uint64_t q = primes[l];
+    const uint64_t mu = barrett_mu[l];
+
+    const uint64_t u   = u_ntt[idx];
+    const uint64_t pk0 = pk0_ntt[pk_idx];
+    const uint64_t pk1 = pk1_ntt[pk_idx];
+
+    const uint64_t upk0 = mul_mod_barrett_60(u, pk0, q, mu);
+    const uint64_t upk1 = mul_mod_barrett_60(u, pk1, q, mu);
+
+    c0_ntt[idx] = add_mod(upk0, me0_ntt[idx], q);
+    c1_ntt[idx] = add_mod(upk1, e1_ntt[idx], q);
+}
+
+/**
+ * 【参考 4-NTT 版】为整批 B 个密文并行采样加密随机多项式 (u, e0, e1)。
+ * 保留用于与 3-NTT 版本做逐比特等价校验或独立的 NTT 域明文加密。
  */
 __global__ void rlwe_sample_encrypt_noise_kernel(
     uint64_t* __restrict__ u_rns,         // [B, L, N]
@@ -223,7 +310,7 @@ __global__ void rlwe_sample_encrypt_noise_kernel(
 }
 
 /**
- * NTT 域融合 RLWE 加密核：
+ * NTT 域融合 RLWE 加密核（4-NTT 通用版，适用于明文 m 已处于 NTT 域的场景）：
  *   c0 = (u_ntt * pk0_ntt + e0_ntt + m_ntt) mod q_l
  *   c1 = (u_ntt * pk1_ntt + e1_ntt)         mod q_l
  *

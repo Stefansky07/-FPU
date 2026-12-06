@@ -257,14 +257,13 @@ def main():
             for l, q in enumerate(PRIMES):
                 m_rns[l][n] = m_int % q
 
-        m_ntt = [gpu_forward_ntt_sim(m_rns[l], PRIMES[l], psi_br[l], psi_shoup[l]) for l in range(2)]
-
         # In-kernel Philox encryption noise
         seed_enc = 1000 + c_idx
         key_enc = (seed_enc & MASK32, (seed_enc >> 32) & MASK32)
         u_rns = [[0] * POLY_N for _ in range(2)]
         e0_rns = [[0] * POLY_N for _ in range(2)]
         e1_rns = [[0] * POLY_N for _ in range(2)]
+        me0_rns = [[0] * POLY_N for _ in range(2)]
         for n in range(POLY_N):
             r0 = philox4x32_10((n, 0, 0x33333333, 0), key_enc)
             r1 = philox4x32_10((n, 0, 0x44444444, 0), key_enc)
@@ -273,17 +272,33 @@ def main():
             e1v = sample_cbd21(r1[0], r1[1])
             for l, q in enumerate(PRIMES):
                 u_rns[l][n] = uv % q
-                e0_rns[l][n] = e0v % q
+                e0_mod = e0v % q
+                e0_rns[l][n] = e0_mod
+                me0_rns[l][n] = (m_rns[l][n] + e0_mod) % q
                 e1_rns[l][n] = e1v % q
 
+        # 3-NTT path: only transform (m + e0), u, e1
+        me0_ntt = [gpu_forward_ntt_sim(me0_rns[l], PRIMES[l], psi_br[l], psi_shoup[l]) for l in range(2)]
         u_ntt = [gpu_forward_ntt_sim(u_rns[l], PRIMES[l], psi_br[l], psi_shoup[l]) for l in range(2)]
-        e0_ntt = [gpu_forward_ntt_sim(e0_rns[l], PRIMES[l], psi_br[l], psi_shoup[l]) for l in range(2)]
         e1_ntt = [gpu_forward_ntt_sim(e1_rns[l], PRIMES[l], psi_br[l], psi_shoup[l]) for l in range(2)]
+
+        # 4-NTT reference path on client 0 to prove bit-for-bit identical ciphertext
+        if c_idx == 0:
+            m_ntt = [gpu_forward_ntt_sim(m_rns[l], PRIMES[l], psi_br[l], psi_shoup[l]) for l in range(2)]
+            e0_ntt = [gpu_forward_ntt_sim(e0_rns[l], PRIMES[l], psi_br[l], psi_shoup[l]) for l in range(2)]
+            for l, q in enumerate(PRIMES):
+                mu = MUS[l]
+                for n in range(POLY_N):
+                    upk0 = mul_mod_barrett_60(u_ntt[l][n], pk0_ntt[l][n], q, mu)
+                    c0_3ntt = (upk0 + me0_ntt[l][n]) % q
+                    c0_4ntt = (upk0 + e0_ntt[l][n] + m_ntt[l][n]) % q
+                    assert c0_3ntt == c0_4ntt, f"3-NTT vs 4-NTT mismatch at l={l}, n={n}"
+            print("[PASS] 2. 3-NTT T(m+e0) vs 4-NTT T(m)+T(e0) ciphertext: 0 bit mismatch")
 
         for l, q in enumerate(PRIMES):
             mu = MUS[l]
             for n in range(POLY_N):
-                c0 = (mul_mod_barrett_60(u_ntt[l][n], pk0_ntt[l][n], q, mu) + e0_ntt[l][n] + m_ntt[l][n]) % q
+                c0 = (mul_mod_barrett_60(u_ntt[l][n], pk0_ntt[l][n], q, mu) + me0_ntt[l][n]) % q
                 c1 = (mul_mod_barrett_60(u_ntt[l][n], pk1_ntt[l][n], q, mu) + e1_ntt[l][n]) % q
                 agg_c0[l][n] = (agg_c0[l][n] + c0) % q
                 agg_c1[l][n] = (agg_c1[l][n] + c1) % q
@@ -308,7 +323,7 @@ def main():
 
     max_abs_err = max(abs(decoded[k] - expected_sum[k]) for k in range(SLOTS))
     l2_err = math.sqrt(sum((decoded[k] - expected_sum[k]) ** 2 for k in range(SLOTS)))
-    print(f"[PASS] 2. Full 4-client RLWE-CKKS Encrypt -> Add -> Decrypt -> Decode:")
+    print(f"[PASS] 3. Full 4-client RLWE-CKKS Encrypt -> Add -> Decrypt -> Decode:")
     print(f"          max_abs_err = {max_abs_err:.3e}, l2_err = {l2_err:.3e} (scale=2^40)")
     assert max_abs_err < 1e-6, f"Decryption error too high: {max_abs_err}"
     print("ALL GPU-CKKS MATHEMATICAL VERIFICATIONS PASSED!")
