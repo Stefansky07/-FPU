@@ -46,7 +46,7 @@ $$\text{展平 } \Delta \;\rightarrow\; \text{L2 范数裁剪} \;\rightarrow\; \
 
 ## 三、原项目的思路与基线情况
 
-在动手做这轮优化之前，原仓库（[triton_kernel.py](https://github.com/Stefansky07/-FPU/blob/main/fpu/triton_kernel.py) 在 commit `056c7bc` 的版本）已经完成了一版结构比较清晰的工程实现：
+在动手做这轮优化之前，原仓库（[triton_kernel.py](https://github.com/Stefansky07/FPU/blob/main/fpu/triton_kernel.py) 在 commit `056c7bc` 的版本）已经完成了一版结构比较清晰的工程实现：
 
 - **三种后端分层**：纯 PyTorch 参考实现 `_ref`、分阶段多 kernel 的 `_triton`，以及面向吞吐的单核融合版 `_triton_v2`。
 - **数值稳定的两趟/多趟 L2 归约**：避免 `atomic_add` 带来的非确定性与浮点累加误差，每个 block 先算局部平方和，再树形归约。
@@ -71,12 +71,12 @@ $$\text{展平 } \Delta \;\rightarrow\; \text{L2 范数裁剪} \;\rightarrow\; \
 ### 第一轮：架构与显存带宽层优化
 
 1. **原生 BF16 / FP16 输入零拷贝直读**
-   - 归约核与融合主核直接加载 `bfloat16` / `float16`（[triton_kernel.py](https://github.com/Stefansky07/-FPU/blob/main/fpu/triton_kernel.py)），在寄存器内通过 `.to(tl.float32)` 完成高精度裁剪、加噪和量化。
+   - 归约核与融合主核直接加载 `bfloat16` / `float16`（[triton_kernel.py](https://github.com/Stefansky07/FPU/blob/main/fpu/triton_kernel.py)），在寄存器内通过 `.to(tl.float32)` 完成高精度裁剪、加噪和量化。
    - 输入侧带宽直接减半（59.1 GB → 29.5 GB），14.8B 模型的总显存占用降到 **44.3 GB（物理 INT8）** 与 **36.9 GB（物理 INT4）**，在 80 GB 单卡上留出超过 35 GB 余量。
 
 2. **Persistent Grid-Stride 归约 + FP64 累加 + Device-Side Scales**
    - 归约改用固定最多 1024 个 CTA 的持久循环（满块循环外提、无分支无 mask，加载挂 `eviction_policy="evict_first"` 减少 L2 缓存污染）。每个向量通道先在 FP32 寄存器累加（循环内无 barrier），循环结束前归约成 `float64` 写入仅 8 KB 的 `partial_sums`，彻底规避 14B+ 规模下 FP32 平方和的精度漂移。
-   - 引入可复用的轻量工作区 [`FPUWorkspace`](https://github.com/Stefansky07/-FPU/blob/main/fpu/triton_kernel.py#L93-L113)（约 12 KB），第二趟归约直接把 `[l2_norm, clip_scale, quant_abs_max, quant_scale, quant_inv_scale, quant_active]` 写进设备侧 `stats_buf`。下游融合主核直接从显存读取标量，全程 **0 次 `.item()` 同步**，让**动态 L2 裁剪 + 动态量化全流程**都可以完整录制为单个 CUDA Graph。
+   - 引入可复用的轻量工作区 [`FPUWorkspace`](https://github.com/Stefansky07/FPU/blob/main/fpu/triton_kernel.py#L93-L113)（约 12 KB），第二趟归约直接把 `[l2_norm, clip_scale, quant_abs_max, quant_scale, quant_inv_scale, quant_active]` 写进设备侧 `stats_buf`。下游融合主核直接从显存读取标量，全程 **0 次 `.item()` 同步**，让**动态 L2 裁剪 + 动态量化全流程**都可以完整录制为单个 CUDA Graph。
 
 3. **在线单趟分组量化（`quant_group_size = 4096`）与物理 INT4 位打包**
    - 融合主核按 4096 元素（4 × 1024 sub-block）切分为 super-tile，恰好对齐 CKKS 默认的 `slot_capacity = 4096`。
@@ -84,7 +84,7 @@ $$\text{展平 } \Delta \;\rightarrow\; \text{L2 范数裁剪} \;\rightarrow\; \
    - 扩展物理输出支持 `quant_bits = 4`（在核内通过 2D reshape 与位拼接把两个 signed int4 打包进 1 字节 `uint8`，输出压缩到 **7.38 GB**，相对 BF16 压缩 4 倍，相对 FP32 压缩 8 倍）以及 `quant_bits = 16`。
 
 4. **双缓冲异步流式导出**
-   - 把 [`fused_private_update_triton_v2_stream_to_cpu`](https://github.com/Stefansky07/-FPU/blob/main/fpu/triton_kernel.py#L1986-L2311) 从原先的「逐块同步分配 → 阻塞拷贝 → 同步落盘」重构为 `Compute Stream || Pinned D2H Copy Stream || 后台线程池落盘` 的三级双缓冲流水线。
+   - 把 [`fused_private_update_triton_v2_stream_to_cpu`](https://github.com/Stefansky07/FPU/blob/main/fpu/triton_kernel.py#L1986-L2311) 从原先的「逐块同步分配 → 阻塞拷贝 → 同步落盘」重构为 `Compute Stream || Pinned D2H Copy Stream || 后台线程池落盘` 的三级双缓冲流水线。
 
 ![FPU 全动态 CUDA Graph 执行数据流图](./images/fig2_cuda_graph_architecture.png)
 
@@ -101,7 +101,7 @@ $$\text{展平 } \Delta \;\rightarrow\; \text{L2 范数裁剪} \;\rightarrow\; \
 2. **软件超越函数拖慢 SFU**：`tl.randn4x` 内部的 Box-Muller 调用了高精度软件 `log`/`sin`/`cos` 多项式，而不是 GPU 硬件 SFU 近似指令。
 3. **持久循环带来的寄存器与调度负担**：当核内计算密度上升（DP RNG 开启）后，持久 `while` 循环反而拉高了活跃寄存器数，压低了 SM 占用率。
 
-针对这三点，我们把 [`_randn4x_for_tile`](https://github.com/Stefansky07/-FPU/blob/main/fpu/triton_kernel.py#L161-L195) 和主核做了四项精确改造（全部在 256M 元素微基准上逐项消融验证过）：
+针对这三点，我们把 [`_randn4x_for_tile`](https://github.com/Stefansky07/FPU/blob/main/fpu/triton_kernel.py#L161-L195) 和主核做了四项精确改造（全部在 256M 元素微基准上逐项消融验证过）：
 
 - **改用 `tl.randint4x` + 硬件 SFU Box-Muller**（`libdevice.fast_logf`、`tl.sqrt`、`libdevice.fast_sinf`、`libdevice.fast_cosf`）+ `num_stages=1`，寄存器溢出归零（`spills=0`），14.8B 折算耗时从 **99.8 ms → 52.2 ms**；
 - **IEEE 23-bit 尾数 bitcast 映射均匀分布**：用 `((r >> 9) | 0x3F800000).bitcast(fp32)` 替代 `uint32 -> float32` 类型转换和乘法，寄存器进一步降到 `regs=56, spills=0`，耗时从 **52.2 ms → 48.9 ms**；
@@ -143,7 +143,7 @@ $$\text{展平 } \Delta \;\rightarrow\; \text{L2 范数裁剪} \;\rightarrow\; \
 
 ### 2. 超大模型（14.8B > $2^{32}$）下的 Philox 32-bit 偏移回绕
 Triton 的 Philox 计数器内部按 32-bit 整数接收 `offset`。Qwen3-14B 有 147.7 亿参数，远超 `int32` 上限（21.47 亿）和 `uint32` 上限（42.95 亿），直接把全局 `int64` 偏移传给 `tl.randn` 会发生高位截断，导致不同参数区段生成完全相同的 DP 噪声，破坏差分隐私假设。
-- **解决**：按 4096 元素的 super-tile 编号 `tile_id` 在 bit 21 处切分（每 $2^{21} \times 4096 = 85.9$ 亿元素为一段）：高位 `hi = tile_id >> 21` 通过质数乘法异或混入 64-bit `eff_seed`，低位 `lo_base = ((tile_id & 0x1FFFFF) << 10)` 严格落在正 `int32` 区间 `[0, 2^31 - 1]` 内，并在 [validate.py](https://github.com/Stefansky07/-FPU/blob/main/fpu/validate.py) 里专门加了跨 $2^{33}$ 边界的偏移去重校验。
+- **解决**：按 4096 元素的 super-tile 编号 `tile_id` 在 bit 21 处切分（每 $2^{21} \times 4096 = 85.9$ 亿元素为一段）：高位 `hi = tile_id >> 21` 通过质数乘法异或混入 64-bit `eff_seed`，低位 `lo_base = ((tile_id & 0x1FFFFF) << 10)` 严格落在正 `int32` 区间 `[0, 2^31 - 1]` 内，并在 [validate.py](https://github.com/Stefansky07/FPU/blob/main/fpu/validate.py) 里专门加了跨 $2^{33}$ 边界的偏移去重校验。
 
 ### 3. 热路径 64-bit 除模指令与多余 `safe_offsets`
 原版融合核在写回时为未来的非线性布局预留了 `offsets // slot_capacity` 与 `offsets % slot_capacity`。当 `offsets` 是 `int64` 时，GPU 上没有原生 64-bit 整数除法指令，编译器会展开成几十条软件模拟指令，显著推高寄存器压力；而 `safe_offsets = tl.minimum(offsets, num_params - 1)` 又会干扰编译器对连续访存的向量化分析。
@@ -151,7 +151,7 @@ Triton 的 Philox 计数器内部按 32-bit 整数接收 `offset`。Qwen3-14B �
 
 ### 4. `tl.randn4x` 暗藏 8 寄存器溢出 + 内联 PTX 触发 LLVM 断言崩溃
 第一轮写完 `tl.randn4x` 后，从代码层面看已经减少了 4 倍 Philox 调用，但实测耗时仍有 87 ms。直到在 A800 上打印编译产物元数据，才看到 `spills=8`；随后尝试用 `tl.inline_asm_elementwise` 手写 `lg2.approx.f32` 时，在 Triton 3.3 的 LLVM 后端上还直接触发了 `SelectionDAGBuilder` 的类型断言崩溃。
-- **解决**：放弃手写内联 PTX，改用 Triton 原生支持的 `tl.extra.cuda.libdevice.fast_logf` / `fast_sinf` / `fast_cosf` + `tl.sqrt`，配合 23-bit 尾数 bitcast、非持久网格和 `num_warps=4, num_stages=1`，顺利实现 **0 寄存器溢出（`regs=56, spills=0`）**，同时在 [validate.py](https://github.com/Stefansky07/-FPU/blob/main/fpu/validate.py) 里对 100 万样本做了均值、方差与有限性统计检验（确认无 `NaN`/`inf`，严格服从 $\mathcal{N}(0, 1)$）。
+- **解决**：放弃手写内联 PTX，改用 Triton 原生支持的 `tl.extra.cuda.libdevice.fast_logf` / `fast_sinf` / `fast_cosf` + `tl.sqrt`，配合 23-bit 尾数 bitcast、非持久网格和 `num_warps=4, num_stages=1`，顺利实现 **0 寄存器溢出（`regs=56, spills=0`）**，同时在 [validate.py](https://github.com/Stefansky07/FPU/blob/main/fpu/validate.py) 里对 100 万样本做了均值、方差与有限性统计检验（确认无 `NaN`/`inf`，严格服从 $\mathcal{N}(0, 1)$）。
 
 ### 5. Python 浮点字面量在 Triton 里的 `fp64` 隐式提升
 写 `tl.maximum(u1, 1e-37)` 时，Python 浮点常量默认按 `fp64` 参与类型推导，结果把 `u1` 整条向量提升成了 `fp64`，紧接着传给只接受 `fp32` 的 `libdevice.fast_logf` 直接编译失败。
